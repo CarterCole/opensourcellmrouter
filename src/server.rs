@@ -329,6 +329,9 @@ struct DispatchOutcome {
     /// The models classifiers picked for the request (see
     /// [`crate::classifiers::cev`] and [`crate::classifiers::llm`]).
     routes: Vec<RouteChoice>,
+    /// Sampling params the chosen provider's wire format forwarded (see
+    /// [`ChatRequest::honored_params`]). Empty when a plugin answered.
+    honored_params: Vec<&'static str>,
 }
 
 /// Runs the full pipeline for one request:
@@ -363,6 +366,7 @@ async fn dispatch(state: &AppState, mut req: ChatRequest) -> Result<DispatchOutc
     let mut active_plugins: Vec<String> = Vec::new();
     let mut sent_model = req.model.clone();
     let mut provider_name = "plugin".to_string();
+    let mut honored_params = Vec::new();
 
     if run_stage(&resolved_plugins, &state.client, Stage::Start, &mut req, &mut resp, &mut active_plugins).await?
         == Flow::Continue
@@ -392,6 +396,7 @@ async fn dispatch(state: &AppState, mut req: ChatRequest) -> Result<DispatchOutc
 
             sent_model = target_model.clone();
             provider_name = provider.name.clone();
+            honored_params = req.honored_params(provider.format);
             tracing::Span::current().record("provider", &provider_name);
             tracing::Span::current().record("model", &sent_model);
             broadcast(
@@ -477,7 +482,14 @@ async fn dispatch(state: &AppState, mut req: ChatRequest) -> Result<DispatchOutc
         },
     );
 
-    resp.ok_or(ApiError::NoResponse).map(|response| DispatchOutcome { response, request_tags, provider, model, routes })
+    resp.ok_or(ApiError::NoResponse).map(|response| DispatchOutcome {
+        response,
+        request_tags,
+        provider,
+        model,
+        routes,
+        honored_params,
+    })
 }
 
 /// Sets `header_name` to a comma-separated tag list (e.g. `vision,nsfw`),
@@ -518,6 +530,19 @@ const X_ROUTER_MODEL: &str = "x-router-model";
 const X_ROUTER_INPUT_TOKENS: &str = "x-router-input-tokens";
 /// `ChatResponse.usage.output_tokens` for this request.
 const X_ROUTER_OUTPUT_TOKENS: &str = "x-router-output-tokens";
+
+/// Comma-separated sampling params (`temperature`, `top_p`, `seed`, `stop`)
+/// that were set on the request *and* forwarded to the upstream — e.g. a
+/// `seed` sent to an Anthropic provider is dropped, so it's absent here.
+/// Omitted when none were.
+const X_ROUTER_PARAMS_HONORED: &str = "x-router-params-honored";
+
+/// Sets [`X_ROUTER_PARAMS_HONORED`], omitted when `params` is empty.
+fn apply_params_header(response: &mut Response, params: &[&str]) {
+    if !params.is_empty() {
+        apply_header(response, X_ROUTER_PARAMS_HONORED, &params.join(","));
+    }
+}
 
 /// Sets all six `X-Router-*` headers.
 fn apply_router_headers(
@@ -587,6 +612,7 @@ async fn chat_completions(State(state): State<AppState>, Json(body): Json<openai
                     &usage,
                 );
                 apply_route_headers(&mut response, &outcome.routes);
+                apply_params_header(&mut response, &outcome.honored_params);
                 response
             }
             Err(e) => e.into_response(),
@@ -631,6 +657,7 @@ async fn dispatch_stream(state: AppState, mut req: ChatRequest, client_format: C
         };
 
     let provider_name = provider.name.clone();
+    let honored_params = req.honored_params(provider.format);
     let sent_model = target_model.clone();
     let tags = req.tags.clone();
     let routes = req.routes.clone();
@@ -717,6 +744,7 @@ async fn dispatch_stream(state: AppState, mut req: ChatRequest, client_format: C
         .body(body)
         .unwrap();
     apply_route_headers(&mut response, &routes);
+    apply_params_header(&mut response, &honored_params);
     response
 }
 
@@ -739,6 +767,7 @@ async fn messages(State(state): State<AppState>, Json(body): Json<anthropic::Ant
                     &usage,
                 );
                 apply_route_headers(&mut response, &outcome.routes);
+                apply_params_header(&mut response, &outcome.honored_params);
                 response
             }
             Err(e) => e.into_response(),
@@ -765,6 +794,7 @@ async fn responses_endpoint(State(state): State<AppState>, Json(body): Json<resp
                     &usage,
                 );
                 apply_route_headers(&mut response, &outcome.routes);
+                apply_params_header(&mut response, &outcome.honored_params);
                 response
             }
             Err(e) => e.into_response(),
@@ -1733,5 +1763,15 @@ mod tests {
         let captured = captured.lock().unwrap();
         assert_eq!(captured[0].1["thinking"], json!({"type": "adaptive"}));
         assert_eq!(captured[0].1["messages"][1], json!({"role": "assistant", "content": "earlier answer"}));
+    }
+
+    #[test]
+    fn params_honored_header_comma_joined_or_omitted() {
+        let mut response = StatusCode::OK.into_response();
+        apply_params_header(&mut response, &[]);
+        assert_eq!(header_value(&response, X_ROUTER_PARAMS_HONORED), None);
+
+        apply_params_header(&mut response, &["top_p", "seed"]);
+        assert_eq!(header_value(&response, X_ROUTER_PARAMS_HONORED), Some("top_p,seed"));
     }
 }

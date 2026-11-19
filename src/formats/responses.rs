@@ -23,7 +23,9 @@ use serde_json::json;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::canonical::{ChatRequest, ChatResponse, ContentPart, Message, PluginRequest, Role, StreamEvent, Tool};
+use crate::canonical::{
+    ChatRequest, ChatResponse, ContentPart, Message, PluginRequest, Role, StreamEvent, Tool, deserialize_stop,
+};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -66,6 +68,18 @@ pub struct ResponsesRequest {
     pub stream: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    /// Not part of the Responses API; accepted as an extension so eval
+    /// harnesses can pin sampling through this endpoint too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    /// Not part of the Responses API (extension, as `seed`). A string or an
+    /// array, as in Chat Completions.
+    #[serde(default, deserialize_with = "deserialize_stop", skip_serializing_if = "Vec::is_empty")]
+    pub stop: Vec<String>,
     /// Plugins to run for this request, e.g. `[{"id": "response-healing"}]`.
     /// Not part of the standard Responses API; stripped before forwarding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -150,7 +164,10 @@ impl From<ResponsesRequest> for ChatRequest {
             system: req.instructions,
             messages,
             max_tokens: req.max_output_tokens,
-            temperature: None,
+            temperature: req.temperature,
+            top_p: req.top_p,
+            seed: req.seed,
+            stop: req.stop,
             thinking: None,
             effort: None,
             task_budget: None,
@@ -362,6 +379,10 @@ mod tests {
             tools: Vec::new(),
             stream: false,
             max_output_tokens: None,
+            temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             plugins: Vec::new(),
         };
 
@@ -387,6 +408,10 @@ mod tests {
             tools: Vec::new(),
             stream: false,
             max_output_tokens: None,
+            temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             plugins: Vec::new(),
         };
 
@@ -419,6 +444,10 @@ mod tests {
             }],
             stream: false,
             max_output_tokens: None,
+            temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             plugins: Vec::new(),
         };
 
@@ -548,5 +577,31 @@ mod tests {
         );
         assert_eq!(events[1].1["item"]["call_id"], "call_1");
         assert_eq!(events[2].1["delta"], r#"{"city":"nyc"}"#);
+    }
+
+    #[test]
+    fn inbound_sampling_params_parse() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-5-codex",
+            "input": [],
+            "temperature": 0.0,
+            "top_p": 0.9,
+            "seed": 42,
+            "stop": "END"
+        }))
+        .unwrap();
+        let chat: ChatRequest = req.into();
+        assert_eq!(chat.temperature, Some(0.0));
+        assert_eq!(chat.top_p, Some(0.9));
+        assert_eq!(chat.seed, Some(42));
+        assert_eq!(chat.stop, vec!["END".to_string()]);
+    }
+
+    #[test]
+    fn inbound_sampling_params_default_to_unset() {
+        let req: ResponsesRequest = serde_json::from_value(json!({"model": "gpt-5-codex", "input": []})).unwrap();
+        let chat: ChatRequest = req.into();
+        assert_eq!((chat.temperature, chat.top_p, chat.seed), (None, None, None));
+        assert!(chat.stop.is_empty());
     }
 }

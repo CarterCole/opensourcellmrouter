@@ -1,0 +1,202 @@
+# opensourcellmrouter — deterministic config for eval runs
+#
+# Copy to e.g. config.eval.toml and run:  cargo run --release -- config.eval.toml
+#
+# Unlike config.example.toml (whose `random` rule ignores the requested
+# model), every request here goes to a provider chosen *only* by its `model`
+# string, so the same eval request always reaches the same backend. Nothing
+# rewrites the model, retries elsewhere, or edits the response body.
+#
+# Sampling params: `temperature`, `top_p`, `seed` and `stop` are forwarded
+# to the upstream. The `x-router-params-honored` response header lists the
+# ones that actually reached it. Anthropic's API has no `seed`, so it never
+# appears there for Anthropic-routed requests. `x-router-provider` and
+# `x-router-model` name the backend that answered; record them alongside
+# each trace.
+
+[server]
+host = "127.0.0.1"   # loopback only — eval traffic never leaves this machine
+port = 8091          # beside a live router on 8090
+dashboard = false
+# Seconds before a non-streaming upstream call is abandoned. 0 = no deadline.
+request_timeout_secs = 600
+# Never re-route a failed call to another provider: a failure should be a
+# failed eval sample, not a silent answer from a different model.
+failover_attempts = 0
+
+[logging]
+enabled = true
+path    = "logs/eval-requests.jsonl"
+
+# ── providers ─────────────────────────────────────────────────────────────────
+
+# llama.cpp server (OpenAI-compatible). llama-server serves whatever model it
+# was started with and ignores the `model` field.
+[[providers]]
+name     = "local-llama"
+format   = "openai"
+base_url = "http://localhost:8080/v1"
+quality  = 60
+cost_per_1m_tokens = 0.0
+
+# Ollama native API — base_url has no /v1 suffix.
+[[providers]]
+name     = "ollama"
+format   = "ollama"
+base_url = "http://localhost:11434"
+quality  = 70
+cost_per_1m_tokens = 0.0
+
+# OpenAI — requires OPENAI_API_KEY in the environment.
+[[providers]]
+name        = "openai"
+format      = "openai"
+base_url    = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+quality     = 90
+cost_per_1m_tokens = 5.0
+
+# Anthropic — requires ANTHROPIC_API_KEY in the environment.
+# Note: some newer Claude models reject `temperature` and `top_p` in the same
+# request; send only one of them.
+[[providers]]
+name        = "anthropic"
+format      = "anthropic"
+base_url    = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+quality     = 95
+cost_per_1m_tokens = 15.0
+
+# OpenRouter (OpenAI-compatible) — requires OPENROUTER_API_KEY.
+# Whether `seed` is honored depends on the underlying provider OpenRouter
+# picks; pin one with OpenRouter's own provider routing if that matters.
+[[providers]]
+name        = "openrouter"
+format      = "openai"
+base_url    = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+quality     = 85
+cost_per_1m_tokens = 5.0
+
+# ── classifiers ───────────────────────────────────────────────────────────────
+# Off: routing below depends only on the model name, never on content tags.
+
+[classifiers.keyword]
+enabled = false
+
+[response_classifiers.refusal]
+enabled = false
+
+# ── routers (first match wins) ────────────────────────────────────────────────
+# `prefix` rules forward `model` unchanged. Order matters: the OpenRouter
+# `vendor/` prefixes come first so e.g. "qwen/qwen3-32b" isn't caught by
+# the Ollama "qwen" rule below.
+
+# OpenRouter — model ids are "vendor/model".
+[[routers]]
+type = "prefix"
+model_prefix = "openai/"
+provider = "openrouter"
+
+[[routers]]
+type = "prefix"
+model_prefix = "anthropic/"
+provider = "openrouter"
+
+[[routers]]
+type = "prefix"
+model_prefix = "meta-llama/"
+provider = "openrouter"
+
+[[routers]]
+type = "prefix"
+model_prefix = "google/"
+provider = "openrouter"
+
+[[routers]]
+type = "prefix"
+model_prefix = "mistralai/"
+provider = "openrouter"
+
+[[routers]]
+type = "prefix"
+model_prefix = "qwen/"
+provider = "openrouter"
+
+[[routers]]
+type = "prefix"
+model_prefix = "deepseek/"
+provider = "openrouter"
+
+# Anthropic direct.
+[[routers]]
+type = "prefix"
+model_prefix = "claude-"
+provider = "anthropic"
+
+# OpenAI direct.
+[[routers]]
+type = "prefix"
+model_prefix = "gpt-"
+provider = "openai"
+
+[[routers]]
+type = "prefix"
+model_prefix = "o3"
+provider = "openai"
+
+[[routers]]
+type = "prefix"
+model_prefix = "o4"
+provider = "openai"
+
+# llama-server: request model "local" or "local-<anything>" (the suffix is
+# just a label for your traces; llama-server ignores it).
+[[routers]]
+type = "prefix"
+model_prefix = "local"
+provider = "local-llama"
+
+# Ollama — pulled models by family, e.g. "llama3.1:8b", "gemma3:latest".
+[[routers]]
+type = "prefix"
+model_prefix = "llama3"
+provider = "ollama"
+
+[[routers]]
+type = "prefix"
+model_prefix = "gemma"
+provider = "ollama"
+
+[[routers]]
+type = "prefix"
+model_prefix = "qwen"
+provider = "ollama"
+
+[[routers]]
+type = "prefix"
+model_prefix = "deepseek-r1"
+provider = "ollama"
+
+# Anything else: deterministically to llama-server (the only candidate, so
+# the score ranking can't vary).
+#
+# CAUTION: a provider whose `api_key_env` is unset at startup is dropped, and
+# its prefix rules then fall through to here, so e.g. "claude-…" would be
+# answered by llama-server. Check the startup log for "skipping provider",
+# and have the eval harness assert `x-router-provider` per sample.
+[[routers]]
+type = "fallback"
+providers = ["local-llama"]
+
+# ── plugins ───────────────────────────────────────────────────────────────────
+# Off: response-healing rewrites malformed JSON in responses, which would hide
+# exactly the failures an eval should measure. A request can still opt in
+# with `"plugins": [{"id": "response-healing"}]`, so the eval client shouldn't
+# send one.
+
+[plugins.response-healing]
+enabled = false
+
+[plugins.pareto-router]
+enabled = false
