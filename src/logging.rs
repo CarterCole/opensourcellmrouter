@@ -54,6 +54,12 @@ pub enum RouterEvent {
 #[derive(Serialize, Deserialize)]
 pub struct LogEntry {
     pub ts_ms: u64,
+    /// Who made the request: the name of the API key it presented (e.g.
+    /// `"laptop"`, or `"default"` for `[server] api_key_env`'s), or the
+    /// subject DID of its kith access token. Absent on an unauthenticated
+    /// server. See [`crate::auth`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     pub provider: String,
     /// Model name as requested by the client.
     pub requested_model: String,

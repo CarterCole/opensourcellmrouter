@@ -8,18 +8,30 @@ exposed and who can reach it:
 [server]
 host        = "127.0.0.1"        # 0.0.0.0 to accept connections from other machines
 port        = 8090
-api_key_env = "ROUTER_API_KEY"   # omit to leave the server unauthenticated
+api_key_env = "ROUTER_API_KEY"   # omit (and the two tables below) to leave the server unauthenticated
 # allowed_hosts         = ["router.lan"]  # host names an unauthenticated router answers to
 # allow_unauthenticated = true            # see below; rarely what you want
+
+# [server.api_keys]              # a key per client, named in the request log
+# laptop = "ROUTER_KEY_LAPTOP"
+
+# [server.kith]                  # short-lived tokens from a kith hub, e.g. for micro VMs
+# issuer   = "https://hub.example"
+# audience = "api://llm-router"
+# subjects = ["did:kith:…"]
 ```
+
+Any one credential gets a request in: `api_key_env`'s key, a key from
+`[server.api_keys]`, or a kith token. Configure as many as you like.
 
 ## `host`
 
 `127.0.0.1` (the default) means only this machine can reach the router.
 Set `host = "0.0.0.0"` if you need another machine to reach it — e.g.
 pointing [`launch-coding-agent.sh`](../launch-coding-agent.sh) at this
-router from a different box. Then you need `api_key_env` too: the router
-refuses to start on an address other machines can reach without one, since
+router from a different box. Then you need a credential too (`api_key_env`,
+`[server.api_keys]` or `[server.kith]`): the router refuses to start on an
+address other machines can reach without one, since
 anyone who reached it could spend your providers' credits and read every
 request on the dashboard.
 
@@ -48,8 +60,8 @@ When set, every route except `/health` requires the key via one of:
   your browser history.
 
 A missing or wrong key gets `401 Unauthorized`. The router fails to start
-if `api_key_env` is set but the named variable isn't, rather than silently
-running unauthenticated.
+if `api_key_env` is set but the named variable isn't (or is empty), rather
+than silently running unauthenticated.
 
 ```bash
 # .env (loaded by demo.sh, or via EnvironmentFile= in a systemd unit)
@@ -70,15 +82,113 @@ pointing a coding-agent CLI at the router by hand (see
 env var to the same value instead of a dummy placeholder — e.g.
 `ANTHROPIC_AUTH_TOKEN=$ROUTER_API_KEY` for Claude Code.
 
+## `[server.api_keys]`
+
+A key per client, so you can tell them apart and replace one without
+touching the others. Each entry maps a name to the environment variable
+holding that client's key:
+
+```toml
+[server.api_keys]
+laptop = "ROUTER_KEY_LAPTOP"
+ci     = "ROUTER_KEY_CI"
+```
+
+Clients send their key the same ways as above. The request log and the
+dashboard feed record which key let each request in, as `"client":
+"laptop"` (`api_key_env`'s key shows as `"default"`). To retire a client,
+delete its line and restart. As with `api_key_env`, a variable that's unset
+or empty stops the router from starting, and so do two clients sharing a
+key.
+
+## `[server.kith]`
+
+Accepts access tokens from a [kith](https://github.com/CarterCole/kith) hub
+in place of a key. A kith access token is an RFC 9068 JWT that the hub
+signs for one audience, and it expires 15 minutes after it's minted. That
+makes it the credential to give a client that can't keep a secret, such as
+a micro VM whose memory may leak. Anyone who copies the token out gets a
+few minutes against this router and nothing else. The key that mints
+tokens never leaves the machine that runs `kith`.
+
+```toml
+[server.kith]
+issuer   = "https://hub.example"    # the hub; tokens' `iss`
+audience = "api://llm-router"       # tokens must be minted for this
+subjects = ["did:kith:…"]           # whose tokens get in (`kith whoami` shows your DID)
+# jwks_url = "https://hub.example/.well-known/jwks.json"   # the default
+```
+
+`subjects` is required. A hub that lets people sign up would otherwise let
+anyone with an account in. `["*"]` accepts every subject the hub signs
+for. Clients send the token wherever they'd send a key, usually
+`Authorization: Bearer <token>`. The log records the token's subject DID as
+`client`.
+
+The router checks each token the way kith's spec (§3.5) requires, and it
+passes kith's shared token test vectors. It checks:
+
+- the `at+jwt` type and the EdDSA signature, by a key the hub publishes;
+- the issuer, and a single audience equal to `audience`;
+- the required claims;
+- expiry, allowing 60 s of clock difference.
+
+A refused token gets `401` with no reason given. Run the router with
+`RUST_LOG=info` to log why (wrong audience, expired, unknown subject, …).
+It refuses delegated tokens (ones with an `act` claim). The router has no
+actions for a delegation's capabilities to narrow, so a delegate would get
+everything the delegator has.
+
+The router fetches the hub's keys from `jwks_url` at startup and every 10
+minutes after that. A token signed with a key it hasn't seen triggers a
+refetch, at most once every 30 s. If the hub can't be reached, keys already
+fetched keep working for an hour; after that every token is refused until
+the hub answers again. `jwks_url` must be `https` unless it's on this
+machine, or someone on the network could swap in keys of their own.
+
+### Micro VMs
+
+Mint the token on the host, which holds your kith keys, and hand the VM
+only the token:
+
+```bash
+# on the host
+TOKEN=$(kith token --aud api://llm-router)
+```
+
+Then, inside the VM, point the client at the router with that token as its
+key. For Claude Code, that's `ANTHROPIC_BASE_URL=http://<host>:8090` and
+`ANTHROPIC_AUTH_TOKEN=$TOKEN`.
+
+The token dies within 15 minutes, so a VM that runs longer needs a fresh
+one. Run `kith token` again a few minutes before it expires, and put the
+result where the VM reads its key, for example a file on a share or behind
+vsock. `kith token` returns its cached token until less than 30 s remain,
+so it's cheap to run often. A client that reads its key once at startup
+will hold a dead token once that time is up. Claude Code's `apiKeyHelper`
+setting runs a command to get its key (say `cat /run/router-token`), so it
+can pick up the fresh one.
+
+What this doesn't do:
+
+- **Tell VMs apart.** Every token the host mints carries the host's DID, so
+  the log shows that DID for every VM. VMs started while `kith token` is
+  returning the same cached token also share that token.
+- **Revoke a token early.** Shutting a VM down doesn't end its token. A
+  copy works until it expires.
+- **Encrypt the connection.** The router speaks plain HTTP. On a host-only
+  network between the VM and the host that's usually fine; anywhere else,
+  put TLS in front (see `host` above).
+
 ## `allowed_hosts`
 
-Without `api_key_env`, the router answers only requests addressed to
+Without any credential configured, the router answers only requests addressed to
 `localhost`, a `*.localhost` name, or an IP address; any other `Host` gets
 `403`. That stops a web page you visit from reaching an unauthenticated
 router through DNS rebinding (pointing its own domain at `127.0.0.1`).
 If you reach an unauthenticated router by another name — one in
-`/etc/hosts`, say — list it in `allowed_hosts`. With `api_key_env` set the
-key does this job, and any host name works.
+`/etc/hosts`, say — list it in `allowed_hosts`. Once a key or `[server.kith]`
+is configured, the credential does this job and any host name works.
 
 ## What the router keeps
 

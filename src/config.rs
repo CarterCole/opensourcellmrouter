@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Context;
+use indexmap::IndexMap;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -203,14 +204,23 @@ pub struct ServerConfig {
     /// Whether to serve the live request dashboard at `/dashboard` (and its
     /// `/dashboard/events` SSE feed).
     pub dashboard: bool,
-    /// Env var holding the key clients must present (as `Authorization:
+    /// Env var holding a key clients may present (as `Authorization:
     /// Bearer <key>`, `x-api-key: <key>`, or `?api_key=<key>`) to reach any
     /// route other than `/health`. Read once at startup — see
-    /// `server::AppState::api_key`. Omit to leave the server unauthenticated
+    /// [`crate::auth::Auth`]. It goes by `"default"` in the request log.
+    /// Omit it, `api_keys` and `kith` to leave the server unauthenticated
     /// (fine for `127.0.0.1`-only use; required reading if `host` is
     /// `0.0.0.0` or otherwise reachable off-box).
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// More keys, one per client: `[server.api_keys]` maps a name, which the
+    /// request log records for each request, to the env var holding that
+    /// client's key, e.g. `laptop = "ROUTER_KEY_LAPTOP"`. Any of them (or
+    /// `api_key_env`'s) gets in.
+    pub api_keys: IndexMap<String, String>,
+    /// Accept access tokens a kith hub signs for this router, in place of a
+    /// key — see [`KithAuthConfig`].
+    pub kith: Option<KithAuthConfig>,
     /// Lets the router start without `api_key_env` on a `host` other
     /// machines can reach, which it otherwise refuses to — for when
     /// something in front of it already controls who gets in (a reverse
@@ -220,8 +230,33 @@ pub struct ServerConfig {
     /// Host names an unauthenticated router answers to besides `localhost`,
     /// `*.localhost` and IP addresses, e.g. `["router.lan"]`. Requests
     /// addressed to any other name get `403`, which keeps web pages from
-    /// reaching it through DNS rebinding. Ignored with `api_key_env` set.
+    /// reaching it through DNS rebinding. Ignored once a key or `kith` is
+    /// configured.
     pub allowed_hosts: Vec<String>,
+}
+
+/// `[server.kith]`: let in callers holding an access token from a
+/// [kith](https://github.com/CarterCole/kith) hub (spec §3.5) — an RFC 9068
+/// JWT the hub signs for one audience and that lives 15 minutes, so one
+/// copied out of a client's memory is soon worth nothing. Clients send it
+/// where they'd send a key. See `docs/security.md`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KithAuthConfig {
+    /// The hub's URL, as its tokens' `iss` names it, e.g. `https://hub.example`.
+    pub issuer: String,
+    /// This router's audience, e.g. `api://llm-router`: a token is accepted
+    /// only if it was minted for this (`kith token --aud api://llm-router`).
+    pub audience: String,
+    /// Where the hub publishes its signing keys. Defaults to
+    /// `<issuer>/.well-known/jwks.json`. Must be `https` unless it's on this
+    /// machine.
+    #[serde(default)]
+    pub jwks_url: Option<String>,
+    /// DIDs whose tokens are accepted, e.g. `["did:kith:…"]`; `["*"]`
+    /// accepts anyone the hub signs for. Required: a hub that lets people
+    /// sign up would otherwise let anyone in.
+    pub subjects: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -231,6 +266,8 @@ impl Default for ServerConfig {
             port: 8090,
             dashboard: false,
             api_key_env: None,
+            api_keys: IndexMap::new(),
+            kith: None,
             allow_unauthenticated: false,
             allowed_hosts: Vec::new(),
         }
@@ -239,25 +276,26 @@ impl Default for ServerConfig {
 
 impl ServerConfig {
     /// Fails if the router would accept connections from other machines
-    /// without an API key (`has_key` false), unless `allow_unauthenticated`
-    /// says something else guards it: anyone who reached it could spend the
-    /// providers' keys and read every request on the dashboard.
-    pub fn check_exposure(&self, has_key: bool) -> anyhow::Result<()> {
-        if has_key || self.allow_unauthenticated || is_loopback(&self.host) {
+    /// without asking for a key or token (`authenticated` false), unless
+    /// `allow_unauthenticated` says something else guards it: anyone who
+    /// reached it could spend the providers' keys and read every request on
+    /// the dashboard.
+    pub fn check_exposure(&self, authenticated: bool) -> anyhow::Result<()> {
+        if authenticated || self.allow_unauthenticated || is_loopback(&self.host) {
             return Ok(());
         }
         anyhow::bail!(
-            "[server] host = \"{}\" accepts connections from other machines, but api_key_env isn't set, so \
-             anyone who can reach it could use your providers and read every request. Set api_key_env (see \
-             docs/security.md), or host = \"127.0.0.1\" — or allow_unauthenticated = true if something in \
-             front of the router already controls who reaches it",
+            "[server] host = \"{}\" accepts connections from other machines, but no api_key_env, \
+             [server.api_keys] or [server.kith] is set, so anyone who can reach it could use your providers \
+             and read every request. Set one (see docs/security.md), or host = \"127.0.0.1\" — or \
+             allow_unauthenticated = true if something in front of the router already controls who reaches it",
             self.host
         )
     }
 }
 
-/// Whether binding `host` only accepts connections from this machine.
-fn is_loopback(host: &str) -> bool {
+/// Whether `host` (an address to bind, or a URL's host) is this machine.
+pub(crate) fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .trim_start_matches('[')
@@ -336,5 +374,51 @@ mod tests {
     fn allow_unauthenticated_lets_other_hosts_start_without_a_key() {
         let config = ServerConfig { allow_unauthenticated: true, ..server("0.0.0.0") };
         assert!(config.check_exposure(false).is_ok());
+    }
+
+    #[test]
+    fn named_keys_and_kith_parse_under_server() {
+        let config: Config = toml::from_str(
+            r#"
+            providers = []
+
+            [server]
+            api_key_env = "ROUTER_API_KEY"
+
+            [server.api_keys]
+            laptop = "ROUTER_KEY_LAPTOP"
+            ci     = "ROUTER_KEY_CI"
+
+            [server.kith]
+            issuer   = "https://hub.example"
+            audience = "api://llm-router"
+            subjects = ["did:kith:host"]
+            "#,
+        )
+        .unwrap();
+
+        let mut names: Vec<_> = config.server.api_keys.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        names.sort();
+        assert_eq!(names, [("ci", "ROUTER_KEY_CI"), ("laptop", "ROUTER_KEY_LAPTOP")]);
+        let kith = config.server.kith.unwrap();
+        assert_eq!(kith.audience, "api://llm-router");
+        assert_eq!(kith.jwks_url, None);
+        assert_eq!(kith.subjects, ["did:kith:host"]);
+    }
+
+    #[test]
+    fn a_misspelt_kith_setting_is_an_error() {
+        let err = toml::from_str::<Config>(
+            r#"
+            providers = []
+            [server.kith]
+            issuer   = "https://hub.example"
+            audience = "api://llm-router"
+            subject  = ["did:kith:host"]
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("subject"), "{err}");
     }
 }
