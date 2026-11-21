@@ -25,10 +25,13 @@ cuda = ["cev-local", "cev-model/cuda"]
 anyhow = "1.0.102"
 async-trait = "0.1.89"
 axum = "0.8.9"
+# Verifying kith access tokens (see src/auth.rs).
+base64 = "0.22"
 cev-core = "0.2.1"
 cev-model = { version = "0.2.1", optional = true }
 cev-rs = "0.2.1"
 cev-runtime = { version = "0.2.1", optional = true }
+ed25519-dalek = "2"
 futures-core = "0.3.32"
 futures-util = "0.3.32"
 indexmap = { version = "2", features = ["serde"] }

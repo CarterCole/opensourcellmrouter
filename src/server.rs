@@ -15,7 +15,7 @@ use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router as AxumRouter};
+use axum::{Extension, Json, Router as AxumRouter};
 use futures_core::Stream;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -24,6 +24,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::Instrument;
 
+use crate::auth::Auth;
 use crate::canonical::{ChatRequest, ChatResponse, RouteChoice, Usage};
 use crate::classifiers::{ClassifierRegistry, ResponseClassifierRegistry};
 use crate::formats::{anthropic, openai, responses};
@@ -50,10 +51,9 @@ pub struct AppState {
     pub in_flight: Arc<AtomicU64>,
     /// Monotonically increasing request id, used to correlate Start/Complete.
     pub next_id: Arc<AtomicU64>,
-    /// Key clients must present to reach any route other than `/health`, if
-    /// `[server] api_key_env` is set — see [`authorize`]. `None` means the
-    /// server is unauthenticated.
-    pub api_key: Option<String>,
+    /// The keys and tokens that reach any route other than `/health` — see
+    /// [`authorize`]. With none configured the server is unauthenticated.
+    pub auth: Arc<Auth>,
     /// Host names an unauthenticated server answers to besides `localhost`
     /// and IP addresses (`[server] allowed_hosts`) — see [`host_allowed`].
     pub allowed_hosts: Vec<String>,
@@ -98,33 +98,40 @@ fn presented_key(headers: &HeaderMap, query: &str) -> Option<String> {
     query.split('&').filter_map(|pair| pair.split_once('=')).find(|(k, _)| *k == "api_key").map(|(_, v)| v.to_string())
 }
 
-/// Rejects any request that doesn't present `state.api_key`, when one is
-/// configured. Without one, rejects any request whose `Host` isn't this
+/// Who made a request, as [`authorize`] established it: the name of the
+/// API key it presented, or the subject DID of its kith token. `None` on an
+/// unauthenticated server. Recorded as the request log's `client`.
+#[derive(Clone)]
+struct Caller(Option<String>);
+
+/// Rejects any request that doesn't present a key or token `state.auth`
+/// accepts, when it has any; otherwise passes the request on with its
+/// [`Caller`]. Without any, rejects any request whose `Host` isn't this
 /// machine (see [`host_allowed`]), so that a web page can't reach the
 /// router through DNS rebinding.
-async fn authorize(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let Some(expected) = &state.api_key else {
+async fn authorize(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    if !state.auth.is_enabled() {
         let host = req.headers().get(header::HOST).map(|v| v.to_str().unwrap_or("")).or_else(|| req.uri().host());
-        return match host {
-            Some(host) if !host_allowed(host, &state.allowed_hosts) => ApiError::UnknownHost.into_response(),
-            _ => next.run(req).await,
-        };
-    };
+        if let Some(host) = host
+            && !host_allowed(host, &state.allowed_hosts)
+        {
+            return ApiError::UnknownHost.into_response();
+        }
+        req.extensions_mut().insert(Caller(None));
+        return next.run(req).await;
+    }
 
     let query = req.uri().query().unwrap_or("");
-    match presented_key(req.headers(), query) {
-        Some(key) if keys_match(&key, expected) => next.run(req).await,
-        _ => ApiError::Unauthorized.into_response(),
+    let Some(credential) = presented_key(req.headers(), query) else {
+        return ApiError::Unauthorized.into_response();
+    };
+    match state.auth.authenticate(&credential).await {
+        Some(name) => {
+            req.extensions_mut().insert(Caller(Some(name)));
+            next.run(req).await
+        }
+        None => ApiError::Unauthorized.into_response(),
     }
-}
-
-/// Whether `presented` is `expected`, taking as long to say no whichever
-/// byte differs, so a client can't learn the key a byte at a time from how
-/// quickly it's turned away. (It can learn its length.)
-fn keys_match(presented: &str, expected: &str) -> bool {
-    let (presented, expected) = (presented.as_bytes(), expected.as_bytes());
-    presented.len() == expected.len()
-        && std::hint::black_box(presented.iter().zip(expected).fold(0u8, |diff, (a, b)| diff | (a ^ b))) == 0
 }
 
 /// Whether `host`, a `Host` header (port optional), names this machine: an
@@ -186,7 +193,7 @@ impl IntoResponse for ApiError {
             ApiError::NoResponse => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "pipeline stopped without producing a response".to_string())
             }
-            ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "missing or invalid API key".to_string()),
+            ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "missing or invalid API key or token".to_string()),
             ApiError::UnknownHost => (
                 StatusCode::FORBIDDEN,
                 "this router answers requests addressed to localhost or an IP address; add other host names \
@@ -342,11 +349,11 @@ struct DispatchOutcome {
 /// the pipeline finishes (successfully or with an error).
 #[tracing::instrument(
     name = "dispatch",
-    skip(state, req),
+    skip(state, req, client),
     fields(request_id = tracing::field::Empty, provider = tracing::field::Empty,
            model = tracing::field::Empty, tags = tracing::field::Empty)
 )]
-async fn dispatch(state: &AppState, mut req: ChatRequest) -> Result<DispatchOutcome, ApiError> {
+async fn dispatch(state: &AppState, mut req: ChatRequest, client: Option<String>) -> Result<DispatchOutcome, ApiError> {
     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
     tracing::Span::current().record("request_id", id);
     let in_flight = state.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
@@ -417,6 +424,7 @@ async fn dispatch(state: &AppState, mut req: ChatRequest) -> Result<DispatchOutc
                             id,
                             entry: LogEntry {
                                 ts_ms: LogEntry::now_ms(),
+                                client,
                                 provider: provider_name,
                                 requested_model,
                                 sent_model,
@@ -461,6 +469,7 @@ async fn dispatch(state: &AppState, mut req: ChatRequest) -> Result<DispatchOutc
             id,
             entry: LogEntry {
                 ts_ms: LogEntry::now_ms(),
+                client,
                 provider: provider_name,
                 requested_model,
                 sent_model,
@@ -568,12 +577,16 @@ enum ClientFormat {
     Responses,
 }
 
-async fn chat_completions(State(state): State<AppState>, Json(body): Json<openai::OpenAiChatRequest>) -> Response {
+async fn chat_completions(
+    State(state): State<AppState>,
+    Extension(Caller(client)): Extension<Caller>,
+    Json(body): Json<openai::OpenAiChatRequest>,
+) -> Response {
     let streaming = body.stream;
     if streaming {
-        dispatch_stream(state, body.into(), ClientFormat::OpenAi).await
+        dispatch_stream(state, body.into(), ClientFormat::OpenAi, client).await
     } else {
-        match dispatch(&state, body.into()).await {
+        match dispatch(&state, body.into(), client).await {
             Ok(outcome) => {
                 let response_tags = outcome.response.tags.clone();
                 let usage = outcome.response.usage.clone();
@@ -600,11 +613,16 @@ async fn chat_completions(State(state): State<AppState>, Json(body): Json<openai
 /// immediately and `RouterEvent::Complete` when the stream finishes.
 #[tracing::instrument(
     name = "dispatch_stream",
-    skip(state, req, client_format),
+    skip(state, req, client_format, client),
     fields(request_id = tracing::field::Empty, provider = tracing::field::Empty,
            model = tracing::field::Empty, tags = tracing::field::Empty)
 )]
-async fn dispatch_stream(state: AppState, mut req: ChatRequest, client_format: ClientFormat) -> Response {
+async fn dispatch_stream(
+    state: AppState,
+    mut req: ChatRequest,
+    client_format: ClientFormat,
+    client: Option<String>,
+) -> Response {
     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
     tracing::Span::current().record("request_id", id);
     let in_flight = state.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
@@ -690,6 +708,7 @@ async fn dispatch_stream(state: AppState, mut req: ChatRequest, client_format: C
                     id,
                     entry: LogEntry {
                         ts_ms: LogEntry::now_ms(),
+                        client,
                         provider: provider_name,
                         requested_model,
                         sent_model,
@@ -720,12 +739,16 @@ async fn dispatch_stream(state: AppState, mut req: ChatRequest, client_format: C
     response
 }
 
-async fn messages(State(state): State<AppState>, Json(body): Json<anthropic::AnthropicMessagesRequest>) -> Response {
+async fn messages(
+    State(state): State<AppState>,
+    Extension(Caller(client)): Extension<Caller>,
+    Json(body): Json<anthropic::AnthropicMessagesRequest>,
+) -> Response {
     let streaming = body.stream;
     if streaming {
-        dispatch_stream(state, body.into(), ClientFormat::Anthropic).await
+        dispatch_stream(state, body.into(), ClientFormat::Anthropic, client).await
     } else {
-        match dispatch(&state, body.into()).await {
+        match dispatch(&state, body.into(), client).await {
             Ok(outcome) => {
                 let response_tags = outcome.response.tags.clone();
                 let usage = outcome.response.usage.clone();
@@ -746,12 +769,16 @@ async fn messages(State(state): State<AppState>, Json(body): Json<anthropic::Ant
     }
 }
 
-async fn responses_endpoint(State(state): State<AppState>, Json(body): Json<responses::ResponsesRequest>) -> Response {
+async fn responses_endpoint(
+    State(state): State<AppState>,
+    Extension(Caller(client)): Extension<Caller>,
+    Json(body): Json<responses::ResponsesRequest>,
+) -> Response {
     let streaming = body.stream;
     if streaming {
-        dispatch_stream(state, body.into(), ClientFormat::Responses).await
+        dispatch_stream(state, body.into(), ClientFormat::Responses, client).await
     } else {
-        match dispatch(&state, body.into()).await {
+        match dispatch(&state, body.into(), client).await {
             Ok(outcome) => {
                 let response_tags = outcome.response.tags.clone();
                 let usage = outcome.response.usage.clone();
@@ -883,14 +910,6 @@ mod tests {
     }
 
     #[test]
-    fn keys_match_only_the_same_key() {
-        assert!(keys_match("secret123", "secret123"));
-        assert!(!keys_match("secret124", "secret123"));
-        assert!(!keys_match("secret12", "secret123"));
-        assert!(!keys_match("", "secret123"));
-    }
-
-    #[test]
     fn host_allowed_takes_this_machine_by_address_or_localhost() {
         for host in [
             "127.0.0.1",
@@ -917,6 +936,22 @@ mod tests {
 
     /// An app with one OpenAI-format provider at `provider`, and `api_key`.
     fn app_with_key(provider: &str, api_key: Option<&str>) -> AxumRouter {
+        let auth = match api_key {
+            Some(key) => {
+                let server = crate::config::ServerConfig {
+                    api_key_env: Some("ROUTER_API_KEY".to_string()),
+                    ..Default::default()
+                };
+                Auth::from_config(&server, |_| Some(key.to_string())).unwrap()
+            }
+            None => Auth::none(),
+        };
+        app_with_auth(provider, auth).0
+    }
+
+    /// An app with one OpenAI-format provider at `provider` that lets in
+    /// what `auth` accepts, and its dashboard feed.
+    fn app_with_auth(provider: &str, auth: Auth) -> (AxumRouter, broadcast::Receiver<Arc<str>>) {
         let config: Config = toml::from_str(&format!(
             r#"
             [[providers]]
@@ -929,6 +964,7 @@ mod tests {
             "#
         ))
         .unwrap();
+        let (events, logged) = broadcast::channel(8);
         let state = AppState {
             router: Arc::new(ModelRouter::from_config(&config).unwrap()),
             client: reqwest::Client::new(),
@@ -936,13 +972,13 @@ mod tests {
             plugins: Arc::new(PluginRegistry::from_config(&config)),
             classifiers: Arc::new(ClassifierRegistry::from_config(&config).unwrap()),
             response_classifiers: Arc::new(ResponseClassifierRegistry::from_config(&config)),
-            events: broadcast::channel(8).0,
+            events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: api_key.map(str::to_string),
+            auth: Arc::new(auth),
             allowed_hosts: Vec::new(),
         };
-        build_app(state, true)
+        (build_app(state, true), logged)
     }
 
     /// Status of `POST /v1/chat/completions` on `router`, sent with `Host:
@@ -995,6 +1031,52 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(status_for(&router, "localhost:8090", &[]).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_log_names_the_key_or_kith_identity_that_let_a_request_in() {
+        use crate::auth::tests::{TestHub, serve_hub};
+
+        let hub = TestHub::new(7, "k1");
+        let issuer = serve_hub(hub.jwks()).await;
+        let server: crate::config::ServerConfig = toml::from_str(&format!(
+            r#"
+            [api_keys]
+            laptop = "LAPTOP_KEY"
+            ci     = "CI_KEY"
+
+            [kith]
+            issuer   = "{issuer}"
+            audience = "api://llm-router"
+            subjects = ["did:kith:host"]
+            "#
+        ))
+        .unwrap();
+        let auth = Auth::from_config(&server, |var| Some(format!("{var}-secret"))).unwrap();
+        let (app, mut logged) = app_with_auth(&echo_model_provider().await, auth);
+        let router = serve(app).await;
+
+        for (header, value, client) in [
+            ("x-api-key", "LAPTOP_KEY-secret".to_string(), "laptop"),
+            ("authorization", "Bearer CI_KEY-secret".to_string(), "ci"),
+            (
+                "authorization",
+                format!("Bearer {}", hub.token(&issuer, "api://llm-router", "did:kith:host", json!({}))),
+                "did:kith:host",
+            ),
+        ] {
+            assert_eq!(status_for(&router, "router.example", &[(header, &value)]).await, StatusCode::OK, "{client}");
+            assert_eq!(completed(&mut logged).await["client"], client);
+        }
+
+        let stranger = hub.token(&issuer, "api://llm-router", "did:kith:mallory", json!({}));
+        let bearer = format!("Bearer {stranger}");
+        assert_eq!(
+            status_for(&router, "router.example", &[("authorization", &bearer)]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(status_for(&router, "router.example", &[("x-api-key", "")]).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status_for(&router, "router.example", &[]).await, StatusCode::UNAUTHORIZED);
     }
 
     /// Serves `app` on a free local port and returns its base URL.
@@ -1067,7 +1149,7 @@ mod tests {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: None,
+            auth: Arc::new(Auth::none()),
             allowed_hosts: Vec::new(),
         };
         let router = serve(build_app(state, false)).await;
@@ -1154,7 +1236,7 @@ mod tests {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: None,
+            auth: Arc::new(Auth::none()),
             allowed_hosts: Vec::new(),
         };
         (serve(build_app(state, false)).await, runtime, logged)
@@ -1290,7 +1372,7 @@ mod tests {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: None,
+            auth: Arc::new(Auth::none()),
             allowed_hosts: Vec::new(),
         };
         let router = serve(build_app(state, false)).await;
@@ -1459,7 +1541,7 @@ mod tests {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: None,
+            auth: Arc::new(Auth::none()),
             allowed_hosts: Vec::new(),
         };
         serve_on_random_port(build_app(state, false)).await

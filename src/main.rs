@@ -1,3 +1,4 @@
+mod auth;
 mod canonical;
 mod classifiers;
 mod config;
@@ -63,15 +64,12 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let api_key = config
-        .server
-        .api_key_env
-        .as_ref()
-        .map(|var| {
-            std::env::var(var).with_context(|| format!("[server] api_key_env = \"{var}\" but that variable is not set"))
-        })
-        .transpose()?;
-    config.server.check_exposure(api_key.is_some())?;
+    let auth = auth::Auth::from_config(&config.server, |var| std::env::var(var).ok())?;
+    config.server.check_exposure(auth.is_enabled())?;
+    for line in auth.describe() {
+        tracing::info!("{line}");
+    }
+    auth.prefetch().await;
 
     let plugin_registry = Arc::new(plugins::PluginRegistry::from_config(&config));
     let classifier_registry = Arc::new(classifiers::ClassifierRegistry::from_config(&config)?);
@@ -90,7 +88,7 @@ async fn main() -> anyhow::Result<()> {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key,
+            auth: Arc::new(auth),
             allowed_hosts: config.server.allowed_hosts.clone(),
         },
         config.server.dashboard,
