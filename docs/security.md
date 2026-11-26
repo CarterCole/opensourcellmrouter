@@ -88,3 +88,52 @@ owner only (`0600`); one created by an older version keeps its mode, so
 check it (`chmod 600 logs/requests.jsonl`). The `cev` classifier stores
 what it's shown of each request (the system prompt, the latest user
 message and its images) in its own database.
+
+## `[[server.api_keys]]` — multiple named keys, each with its own rate limit
+
+If several clients share one router (e.g. Claude Code, Copilot, and Codex
+all pointed at the same `host:port` per
+[`docs/coding-agents.md`](coding-agents.md)) and you want to cap each one
+independently, replace `api_key_env` with a list of named keys:
+
+```toml
+[[server.api_keys]]
+name              = "claude-code"
+env               = "CLAUDE_CODE_KEY"
+requests_per_min  = 60
+
+[[server.api_keys]]
+name              = "copilot"
+env               = "COPILOT_KEY"
+requests_per_min  = 120
+
+[[server.api_keys]]
+name = "codex"
+env  = "CODEX_KEY"
+# requests_per_min omitted = unlimited for this key
+```
+
+This is a separate mode from `api_key_env`, not an addition to it: if
+`api_keys` is non-empty, `api_key_env` is ignored entirely (the router logs
+a startup warning if both are set). Each entry's `env` var is resolved once
+at startup and must be set, same fail-fast behavior as `api_key_env`.
+
+Authentication works the same way (`Authorization: Bearer`, `x-api-key`, or
+`?api_key=`), just matched against whichever key was presented instead of a
+single shared secret — an unrecognized key still gets `401`.
+
+`requests_per_min` enforces a fixed 60-second window per key (not a smooth
+token bucket — a client can burst up to its limit right at a window
+boundary, then again right after). Exceeding it returns `429 Too Many
+Requests` with a `Retry-After: <seconds>` header and the same
+`{"error":{"type":"router_error",...}}` body shape as other errors. Omit
+`requests_per_min` for a key to leave it uncapped.
+
+## `x-request-id` response header
+
+Every response — success, error, and streaming — carries an `x-request-id`
+header: the OTel trace id for that request when
+[telemetry](telemetry.md) is enabled (so you can paste it straight into
+your tracing backend), or a plain incrementing counter otherwise. It also
+matches the `id` used to correlate that request's dashboard event and
+JSONL log line.

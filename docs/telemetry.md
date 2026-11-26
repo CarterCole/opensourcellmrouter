@@ -24,15 +24,37 @@ Both spans share the same trace id.
 
 ## What gets measured
 
-Four instruments, recorded once per completed request (success or error),
-all tagged with `provider`, `model`, `error` attributes:
+Recorded once per upstream attempt (a failed attempt the router then fails
+over counts as one `error = true` request), tagged with `provider`, `model`
+(sent upstream), `requested_model` (what the client asked for) and `error`:
 
 | Instrument | Type | Meaning |
 |---|---|---|
-| `router.requests` | counter | Requests handled |
-| `router.request.duration_ms` | histogram | End-to-end pipeline duration |
+| `router.requests` | counter | Upstream attempts |
+| `router.request.duration_ms` | histogram | End-to-end pipeline duration; buckets 50 ms – 300 s |
 | `router.tokens.input` | counter | Input tokens (omitted on error) |
 | `router.tokens.output` | counter | Output tokens (omitted on error) |
+
+And once per finished request, for how it was classified:
+
+| Instrument | Attributes | Meaning |
+|---|---|---|
+| `router.request.tags` | `tag` | Classifier tags (`none` when untagged) |
+| `router.response.tags` | `tag` | Response-classifier tags, e.g. `refusal` |
+| `router.classifier.picks` | `classifier`, `provider`, `model` | `cev`/`llm` picks, whether or not a rule acted on them |
+| `router.plugins` | `plugin` | Plugins that changed the request or response |
+
+And for upstream health ([health.md](health.md)):
+
+| Instrument | Type | Attributes |
+|---|---|---|
+| `router.upstream.healthy` | gauge: 1 healthy, 0.5 half-open, 0 ejected | `provider`, `model` (`*` = whole provider) |
+| `router.upstream.latency_ms` | gauge: average latency of successful requests | `provider`, `model` |
+| `router.upstream.ejections` | counter | `provider`, `model`, `reason` |
+| `router.upstream.probes` | counter | `provider`, `result` (`ok`/`fail`) |
+| `router.ratelimit.used` / `router.ratelimit.limit` | gauge | `provider`, `scope`, `window` |
+| `router.ratelimit.remaining` | gauge: as the upstream reported | `provider`, `scope`, `kind` |
+| `router.ratelimit.blocked` | gauge: 1 while held off | `provider`, `scope` |
 
 ## What gets logged
 
@@ -56,9 +78,12 @@ sample_ratio  = 1.0                       # trace sampling, 0.0-1.0
 | Field | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | Turn OTel export on. When `false` (or the section is omitted), no exporters are constructed and `tracing` behaves exactly as without this feature. |
-| `otlp_endpoint` | `http://localhost:4318` | OTLP/HTTP endpoint for traces, metrics, and logs. |
+| `otlp_endpoint` | `http://localhost:4318` | OTLP/HTTP base endpoint; `/v1/traces`, `/v1/metrics` and `/v1/logs` are appended. |
 | `service_name` | `opensourcellmrouter` | `service.name` resource attribute. |
 | `sample_ratio` | `1.0` | Fraction of traces sampled. Applies to traces only — metrics and logs are always exported in full when enabled. |
+
+A collector that wants auth gets it from the standard env var, e.g. in `.env`:
+`OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>` (values are URL-encoded).
 
 ## Correlating a log line with its trace
 

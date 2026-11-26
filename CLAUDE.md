@@ -25,7 +25,9 @@ RUST_LOG=debug cargo run
 
 ## Architecture
 
-This is an async Rust proxy server (Axum + Tokio) that exposes two API endpoints — OpenAI-compatible `/v1/chat/completions` and Anthropic-compatible `/v1/messages` — and routes requests to one or more upstream LLM providers via a configurable pipeline.
+This is an async Rust proxy server (Axum + Tokio) that exposes OpenAI-compatible `/v1/chat/completions` and Anthropic-compatible `/v1/messages` (plus the OpenAI-shaped `/v1/embeddings`, `/v1/images`, `/v1/audio/speech`, `/v1/audio/transcriptions`, and a Gemini Decisions passthrough at `/v1/decisions`) and routes requests to one or more upstream LLM providers via a configurable pipeline.
+
+Provider `format`s: `openai`, `anthropic`, `ollama`, `google` (Gemini native — one provider backs chat, images, embeddings and audio because Gemini models everything through `generateContent`), and `comfy` (a ComfyUI server, image generation only). The non-chat endpoints (`/v1/embeddings`, `/v1/images`, `/v1/audio/*`) bypass the router pipeline and dispatch by model name via `provider_for_model`, branching on the provider's `format` to translate to/from its native shape (see `server.rs`). `/v1/decisions` is a standalone passthrough configured by `[decisions]`, not part of the `providers`/`routers` pipeline. See `docs/providers.md`, `docs/reasoning.md`, `docs/decisions.md`.
 
 ### Pipeline
 
@@ -53,9 +55,11 @@ A plugin hook returning `Flow::Stop` from `on_start`/`pre_request` skips routing
 - **`config.rs`** — TOML config deserialized at startup. Defines `RouterRule` variants, `ProviderConfig`, `PluginEntryConfig`, etc.
 - **`router.rs`** — `ModelRouter` walks the ordered `routers` chain. At startup it calls `discover_models()` to populate `available_models` (used by the `discover` rule for Ollama).
 - **`server.rs`** — Axum routes, `AppState`, and the `dispatch()` function that orchestrates the full pipeline. Also serves the live dashboard and `POST /v1/feedback`.
-- **`formats/`** — Wire-format adapters: `openai.rs`, `anthropic.rs`, `ollama.rs`. Each implements `From`/`Into` for `ChatRequest`/`ChatResponse`.
+- **`formats/`** — Wire-format adapters: `openai.rs`, `anthropic.rs`, `ollama.rs`, `google.rs` (Gemini native — `generateContent`/`streamGenerateContent`, plus image/embedding/speech/transcription request builders, auth via `x-goog-api-key`), `comfy.rs` (ComfyUI txt2img graph + `/history` parsing). Each chat format implements `From`/`Into` for `ChatRequest`/`ChatResponse`.
 - **`plugins/mod.rs`** — `Plugin` trait and `PluginRegistry`. Plugins registered here in a fixed order; config enables/disables defaults; requests can opt in per-call via `"plugins": [{"id": "..."}]`.
 - **`classifiers/mod.rs`** — `Classifier` trait/`ClassifierRegistry` (pre-routing, request tags; `keyword.rs`) and `ResponseClassifier` trait/`ResponseClassifierRegistry` (post-response, response tags; `refusal.rs`). `cev.rs` asks a [cev](https://github.com/CarterCole/rust-cev) model which configured model should answer (a pick in `ChatRequest.routes`) and takes corrections via `POST /v1/feedback`, keyed by the `x-cev-decision-id` response header. `llm.rs` asks a chat model on a configured provider (e.g. `claude-haiku-5-5`) the same question; its picks have no confidence and no decision of their own. Running both takes `mode = "teacher"` on `llm` (startup fails otherwise): each llm pick is then sent to cev, in the background, as the label for cev's decision on that request. `RouteChoice.classifier` says which made a pick; each `cev`/`llm` rule routes only on its own classifier's.
+- **`health.rs`** — `HealthRegistry`: a circuit breaker per `(provider, model)` plus a provider-wide entry (`model = "*"`), fed by `server::dispatch` (`record_success`/`record_failure`, classified by `classify_failure`) and the token-free probe task in `main.rs` (`Provider::probe`). `ModelRouter::resolve_avoiding` skips ejected upstreams in every rule; failover avoids the failed pair or whole provider. Exposed at `GET /health/upstreams` and as `router.upstream.*` OTel metrics. See `docs/health.md`.
+- **`ratelimit.rs`** — a `Limiter` per `Provider` (`provider.limits()`): budgets from `[providers.rate_limit]` (per minute / UTC day, requests, tokens, header-summed units like Cloudflare neurons) plus upstream `Retry-After`/`x-ratelimit-*`/`anthropic-ratelimit-*` headers, read on every chat reply. Routing skips a provider out of budget; if that's the only blocker, the client gets 429 + `Retry-After` (`ModelRouter::rate_limited_for`).
 - **`provider.rs`** — `Provider` wraps a `ProviderConfig` and handles the actual HTTP call to the upstream, translating via `formats/`.
 
 ### Router rules (evaluated in order, first match wins)

@@ -99,7 +99,7 @@ cev is unsure of (see [learning from `llm`](classifiers.md#learning-from-llm)).
 
 ### `price`
 
-Picks the candidate provider with the lowest `cost_per_1m_tokens`. If
+Picks the candidate provider with the lowest cost for the requested model. Cost is the model's discovered price (3:1 input:output blend) when discovery reported one, otherwise the provider's `cost_per_1m_tokens`. If
 `max_cost_per_1m_tokens` is set, candidates above it are excluded; if that
 leaves nothing, this rule passes through. `providers` restricts the
 candidate set (default: every configured provider).
@@ -140,7 +140,7 @@ min_tokens_per_sec = 30
 Always resolves (given at least one candidate): ranks candidates by
 
 ```text
-score = quality_bias * quality - (1 - quality_bias) * cost_per_1m_tokens
+score = quality_bias * quality - (1 - quality_bias) * cost   # cost as in `price`: discovered per-model price, else cost_per_1m_tokens
 ```
 
 and picks the highest. `quality_bias` defaults to `0.5`; `0.0` always prefers
@@ -156,8 +156,10 @@ quality_bias = 0.5
 ### `discover`
 
 Matches if `model` is one of the models `provider` reports having available,
-as discovered at startup via `GET /api/tags` (currently only implemented for
-`format = "ollama"` providers — see [providers.md](providers.md)). If
+as discovered at startup via `GET /api/tags` (`format = "ollama"`),
+`GET {base_url}/models` (`format = "openai"`, e.g. OpenRouter), or
+`GET {base_url}/models` (`format = "anthropic"`, needs the API key) — see
+[providers.md](providers.md#model-discovery). If
 discovery hasn't run, found nothing, or didn't report `model`, this rule
 passes through.
 
@@ -209,3 +211,32 @@ otherwise informational):
 | `quality` | `fallback` |
 | `latency_ms` | `latency` |
 | `throughput_tokens_per_sec` | `throughput` |
+
+## Runtime failover
+
+After an upstream errors (connection failure, a non-2xx reply other than
+400/413/422, or the `request_timeout_secs` deadline), the router walks the
+rule chain again avoiding what failed, up to `[server] failover_attempts`
+extra tries (default `2`; `0` fails fast). It avoids just that
+provider/model, or the whole provider if it couldn't be reached or rejected
+the key. Every rule also skips upstreams the health tracker has ejected,
+providers that weren't loaded (a missing API key), and models lacking a
+needed capability. See [health.md](health.md). Requests a plugin routed via
+`forced_provider` never fail over, and streaming requests only fail over
+before the first byte is sent. A stream that dies mid-response is not
+retried.
+
+## Config validation
+
+At startup the router rejects configs whose rules reference provider names
+that don't exist in `[[providers]]` (or that duplicate a provider name), and
+logs a warning if the chain has no terminal `fallback`/`random` rule.
+
+## Model listing
+
+`GET /v1/models` returns an OpenAI-shaped list of every model the router can
+enumerate: models discovered from providers at startup (Ollama, and OpenAI-format
+providers such as OpenRouter, which adds about 480 models), plus
+`rewrite_model` targets and `random` candidates named in rules. Models
+reachable only through open-ended `prefix` matches can't be enumerated and
+won't appear.

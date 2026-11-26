@@ -119,11 +119,43 @@ pub struct OpenAiChatRequest {
     pub tools: Vec<OpenAiTool>,
     #[serde(default)]
     pub stream: bool,
+    /// OpenRouter/numes-style reasoning control, e.g. `{"effort": "high"}` or
+    /// `{"enabled": false}`. Mapped to the canonical `effort` level (which each
+    /// provider translates — e.g. Gemini's `thinkingConfig`). See
+    /// `docs/reasoning.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningConfig>,
     /// Plugins to run for this request, e.g. `[{"id": "response-healing"}]`.
     /// Not part of the standard OpenAI API; ignored by upstream providers
     /// since it's stripped before forwarding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginRequest>,
+}
+
+/// OpenRouter/numes reasoning controls. The router maps `effort` (and
+/// `enabled: false` -> `"none"`) onto the canonical `effort` level; `max_tokens`
+/// and `exclude` are accepted but not yet forwarded (see `docs/reasoning.md`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ReasoningConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl ReasoningConfig {
+    /// The canonical `effort` level this implies: an explicit `effort`, else
+    /// `"none"` when `enabled: false`, else nothing.
+    fn to_effort(&self) -> Option<String> {
+        self.effort.clone().or(match self.enabled {
+            Some(false) => Some("none".to_string()),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -323,6 +355,8 @@ impl From<OpenAiChatRequest> for ChatRequest {
             })
             .collect();
 
+        let effort = req.reasoning.as_ref().and_then(|r| r.to_effort());
+
         ChatRequest {
             model: req.model,
             system,
@@ -330,7 +364,7 @@ impl From<OpenAiChatRequest> for ChatRequest {
             max_tokens: req.max_tokens,
             temperature: req.temperature,
             thinking: None,
-            effort: None,
+            effort,
             task_budget: None,
             output_schema,
             tools,
@@ -374,6 +408,8 @@ impl From<&ChatRequest> for OpenAiChatRequest {
             })
             .collect();
 
+        let reasoning = req.effort.clone().map(|effort| ReasoningConfig { effort: Some(effort), ..Default::default() });
+
         OpenAiChatRequest {
             model: req.model.clone(),
             messages,
@@ -382,6 +418,7 @@ impl From<&ChatRequest> for OpenAiChatRequest {
             response_format,
             tools,
             stream: req.stream,
+            reasoning,
             plugins: Vec::new(),
         }
     }
@@ -649,6 +686,47 @@ where
     ReceiverStream::new(rx)
 }
 
+/// Response from `GET {base_url}/models`. Plain OpenAI only sends `id`;
+/// OpenRouter also sends `context_length` and `pricing` (USD per token, as
+/// decimal strings), which are optional here.
+#[derive(Debug, Deserialize)]
+pub struct ModelsResponse {
+    pub data: Vec<ModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModelEntry {
+    pub id: String,
+    #[serde(default)]
+    pub context_length: Option<u64>,
+    #[serde(default)]
+    pub pricing: Option<ModelPricing>,
+    #[serde(default)]
+    pub architecture: Option<ModelArchitecture>,
+    /// Request parameters the model accepts (numes/OpenRouter), e.g.
+    /// `["tools", "tool_choice", "reasoning", "structured_outputs"]`. Mapped to
+    /// capability tags by `provider::capabilities_from_params`.
+    #[serde(default)]
+    pub supported_parameters: Option<Vec<String>>,
+}
+
+/// OpenRouter-style `architecture` object (also used by numes).
+#[derive(Debug, Deserialize)]
+pub struct ModelArchitecture {
+    #[serde(default)]
+    pub input_modalities: Option<Vec<String>>,
+    #[serde(default)]
+    pub output_modalities: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModelPricing {
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub completion: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +753,38 @@ mod tests {
     }
 
     #[test]
+    fn inbound_reasoning_effort_maps_to_canonical_effort() {
+        let req: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "gemini-3.8-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "high"},
+        }))
+        .unwrap();
+        let chat: ChatRequest = req.into();
+        assert_eq!(chat.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn inbound_reasoning_disabled_maps_to_none_effort() {
+        let req: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "gemini-3.8-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": {"enabled": false},
+        }))
+        .unwrap();
+        let chat: ChatRequest = req.into();
+        assert_eq!(chat.effort.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn outbound_effort_maps_to_reasoning_object() {
+        let mut chat = chat_request(None);
+        chat.effort = Some("medium".to_string());
+        let req = OpenAiChatRequest::from(&chat);
+        assert_eq!(req.reasoning.unwrap().effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
     fn inbound_response_format_extracts_schema() {
         let schema = json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": false});
         let req = OpenAiChatRequest {
@@ -688,6 +798,7 @@ mod tests {
             }),
             tools: Vec::new(),
             stream: false,
+            reasoning: None,
             plugins: Vec::new(),
         };
 
@@ -705,6 +816,7 @@ mod tests {
             response_format: None,
             tools: Vec::new(),
             stream: false,
+            reasoning: None,
             plugins: Vec::new(),
         };
 
@@ -747,6 +859,7 @@ mod tests {
             response_format: None,
             tools: Vec::new(),
             stream: false,
+            reasoning: None,
             plugins: Vec::new(),
         };
 
@@ -781,6 +894,7 @@ mod tests {
             response_format: None,
             tools: Vec::new(),
             stream: false,
+            reasoning: None,
             plugins: Vec::new(),
         };
 
@@ -812,6 +926,7 @@ mod tests {
             response_format: None,
             tools: Vec::new(),
             stream: false,
+            reasoning: None,
             plugins: Vec::new(),
         };
 
@@ -935,6 +1050,7 @@ mod tests {
             response_format: None,
             tools: Vec::new(),
             stream: false,
+            reasoning: None,
             plugins: Vec::new(),
         };
 
@@ -966,6 +1082,7 @@ mod tests {
             response_format: None,
             tools: Vec::new(),
             stream: false,
+            reasoning: None,
             plugins: Vec::new(),
         };
 

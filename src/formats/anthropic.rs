@@ -727,6 +727,22 @@ where
     ReceiverStream::new(rx)
 }
 
+/// One page of `GET /v1/models`. Only the fields the router uses; the API
+/// returns more per model (display name, capabilities, lifecycle).
+#[derive(Debug, Deserialize)]
+pub struct ModelsPage {
+    pub data: Vec<ModelListEntry>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub last_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModelListEntry {
+    pub id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

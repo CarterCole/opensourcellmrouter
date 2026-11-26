@@ -13,7 +13,7 @@ LLAMA_PORT=8080
 OLLAMA_PORT=11434
 LLAMA_BIN=/home/carter/Code/llama.cpp/build/bin/llama-server
 DEFAULT_MODEL=/home/carter/models/Llama-3.2-3B-Instruct-Q4_K_M.gguf
-VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
 LLAMA_LOG=/tmp/llama-server-demo.log
 CONFIG=config.toml
 

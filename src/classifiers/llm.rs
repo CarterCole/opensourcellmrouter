@@ -288,9 +288,12 @@ impl Classifier for LlmClassifier {
             routes: Vec::new(),
         };
 
-        let reply = tokio::time::timeout(self.timeout, self.provider.send(&self.client, &question))
-            .await
-            .with_context(|| format!("no answer from provider '{}' within {:?}", self.provider.name, self.timeout))??;
+        let reply =
+            tokio::time::timeout(self.timeout, self.provider.send(&self.client, &question, &Default::default()))
+                .await
+                .with_context(|| {
+                    format!("no answer from provider '{}' within {:?}", self.provider.name, self.timeout)
+                })??;
         let picked = self.parse(&reply.content).with_context(|| {
             format!("'{}' answered {:?}, which doesn't name one of `models`", self.model, reply.content)
         })?;

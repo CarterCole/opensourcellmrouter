@@ -126,6 +126,40 @@
     border: 1px solid #3a4a6b;
     color: #9cc0ff;
   }
+  #upstreams {
+    padding: 0.6rem 1rem;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    align-items: center;
+    font-size: 0.75rem;
+  }
+  #upstreams .label { color: var(--muted); }
+  .up {
+    display: inline-flex;
+    gap: 0.35rem;
+    align-items: baseline;
+    padding: 0.15rem 0.5rem;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    font-variant-numeric: tabular-nums;
+  }
+  .up .dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; align-self: center; }
+  .up.healthy .dot { background: #6ee7a0; }
+  .up.half_open { border-color: #6b5a2d; }
+  .up.half_open .dot { background: #f0c060; }
+  .up.ejected { border-color: #4a2d2d; }
+  .up.ejected .dot { background: var(--error); }
+  .up .meta { color: var(--muted); }
+  .up.limited { border-color: #6b5a2d; }
+  .up.limited .dot { background: #f0c060; }
+  .up.blocked { border-color: #4a2d2d; }
+  .up.blocked .dot { background: var(--error); }
+  #ratelimits { padding: 0 1rem 0.6rem; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; font-size: 0.75rem; }
+  #ratelimits:empty { display: none; }
+  #ratelimits .label { color: var(--muted); }
 </style>
 </head>
 <body>
@@ -134,6 +168,8 @@
   <span id="status" class="disconnected">connecting…</span>
   <span id="count"></span>
 </header>
+<section id="upstreams" aria-label="Upstream health"><span class="label">upstreams: loading…</span></section>
+<section id="ratelimits" aria-label="Rate limits"></section>
 <main id="entries"></main>
 <script>
 const MAX_ENTRIES = 200;
@@ -437,6 +473,102 @@ function connect() {
   };
 }
 
+// Upstream health (GET /health/upstreams): one chip per provider/model —
+// green healthy, amber half-open (next request is a trial), red ejected —
+// ejected first. Provider-wide entries ("*") show only when not healthy.
+const upstreamsEl = document.getElementById('upstreams');
+
+function renderUpstreams(data) {
+  const ups = data.upstreams
+    .filter(u => u.model !== '*' || u.state !== 'healthy')
+    .sort((a, b) => (a.state === b.state ? 0 : a.state === 'ejected' ? -1 : b.state === 'ejected' ? 1 : a.state === 'half_open' ? -1 : 1)
+      || (a.provider + a.model).localeCompare(b.provider + b.model));
+  const label = document.createElement('span');
+  label.className = 'label';
+  const down = ups.filter(u => u.state !== 'healthy').length;
+  label.textContent = 'upstreams' + (data.enabled ? '' : ' (health routing off)') + ': ' + down + ' not healthy';
+  const chips = ups.map(u => {
+    const chip = document.createElement('span');
+    chip.className = 'up ' + u.state;
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    const name = document.createElement('span');
+    name.textContent = u.provider + (u.model === '*' ? ' (all models)' : ' / ' + u.model);
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    const bits = [];
+    if (u.state === 'ejected') bits.push((u.reason || 'ejected') + (u.retry_in_secs != null ? ', retry in ' + u.retry_in_secs + 's' : ''));
+    if (u.state === 'half_open') bits.push('trial next');
+    if (u.latency_ewma_ms != null) bits.push(Math.round(u.latency_ewma_ms) + 'ms');
+    if (u.success_rate != null && u.requests) bits.push(Math.round(u.success_rate * 100) + '% ok');
+    meta.textContent = bits.join(' · ');
+    chip.title = [u.requests + ' requests, ' + u.failures + ' failed, ' + u.ejections + ' ejections', u.last_error || '']
+      .filter(Boolean).join('\n');
+    chip.append(dot, name, meta);
+    return chip;
+  });
+  upstreamsEl.replaceChildren(label, ...chips);
+}
+
+// Rate limits: per provider (or model), used / budget for each configured
+// window, and what the upstream's headers last reported. Amber at 80% of a
+// budget, red while the router is holding the provider off.
+const ratelimitsEl = document.getElementById('ratelimits');
+
+function renderRateLimits(list) {
+  const fmt = n => n >= 10000 ? Math.round(n / 1000) + 'k' : String(Math.round(n * 100) / 100);
+  const chips = list.filter(r => r.blocked || Object.keys(r.observed).length || Object.values(r.limits).some(v => typeof v === 'number')).map(r => {
+    const l = r.limits;
+    const parts = [];
+    let worst = 0;
+    const add = (name, used, cap) => {
+      if (cap == null) return;
+      worst = Math.max(worst, used / cap);
+      parts.push(name + ' ' + fmt(used) + '/' + fmt(cap));
+    };
+    add('min', r.requests_last_minute, l.requests_per_minute);
+    add('day', r.requests_today, l.requests_per_day);
+    add('tok/min', r.tokens_last_minute, l.tokens_per_minute);
+    add('tok/day', r.tokens_today, l.tokens_per_day);
+    add((l.units_header || 'units') + '/day', r.units_today, l.units_per_day);
+    for (const [kind, o] of Object.entries(r.observed)) {
+      if (o.remaining == null) continue;
+      if (o.limit) worst = Math.max(worst, 1 - o.remaining / o.limit);
+      parts.push(kind + ' left ' + fmt(o.remaining) + (o.limit ? '/' + fmt(o.limit) : ''));
+    }
+    const chip = document.createElement('span');
+    chip.className = 'up ' + (r.blocked ? 'blocked' : worst >= 0.8 ? 'limited' : 'healthy');
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    const name = document.createElement('span');
+    name.textContent = r.provider + (r.scope === '*' ? '' : ' / ' + r.scope);
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    meta.textContent = (r.blocked ? 'held off ' + r.retry_in_secs + 's · ' : '') + parts.join(' · ');
+    chip.title = r.reason || '';
+    chip.append(dot, name, meta);
+    return chip;
+  });
+  if (!chips.length) { ratelimitsEl.replaceChildren(); return; }
+  const label = document.createElement('span');
+  label.className = 'label';
+  label.textContent = 'rate limits:';
+  ratelimitsEl.replaceChildren(label, ...chips);
+}
+
+async function pollUpstreams() {
+  try {
+    const resp = await fetch('/health/upstreams' + location.search);
+    if (resp.ok) {
+      const data = await resp.json();
+      renderUpstreams(data);
+      renderRateLimits(data.rate_limits || []);
+    }
+  } catch {}
+}
+
+pollUpstreams();
+setInterval(pollUpstreams, 5000);
 connect();
 </script>
 </body>

@@ -1,0 +1,36 @@
+# Installed by the opensourcellmrouter .deb (see [package.metadata.deb] in
+# Cargo.toml). Config: /etc/opensourcellmrouter/config.toml. API keys:
+# /etc/opensourcellmrouter/env (KEY=value lines, mode 0600). State, including
+# the JSONL request log, lives in /var/lib/opensourcellmrouter.
+[Unit]
+Description=opensourcellmrouter: a local-first LLM router
+Documentation=https://github.com/CarterCole/opensourcellmrouter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/opensourcellmrouter /etc/opensourcellmrouter/config.toml
+EnvironmentFile=-/etc/opensourcellmrouter/env
+Environment=RUST_LOG=info
+StateDirectory=opensourcellmrouter
+WorkingDirectory=/var/lib/opensourcellmrouter
+DynamicUser=yes
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

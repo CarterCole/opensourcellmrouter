@@ -79,6 +79,12 @@ pub struct LogEntry {
     pub messages: Vec<Message>,
     pub response: Option<ChatResponse>,
     pub error: Option<String>,
+    /// Token usage for streamed requests, where there is no complete
+    /// `response` to carry it — captured from the stream's final
+    /// `Done` event. `None` for non-streamed requests (their usage lives in
+    /// `response.usage`) and for streams that ended without reporting usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::canonical::Usage>,
 }
 
 impl LogEntry {

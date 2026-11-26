@@ -4,9 +4,24 @@
 
 A fast, local-first LLM router. Drop it in front of any OpenAI- or Anthropic-compatible client and route requests across a configurable pipeline of local and cloud providers — with classifiers, cost/latency/random routing rules, plugins, a live dashboard, and a built-in TUI.
 
+```bash
+brew install cartercole/tap/opensourcellmrouter && brew services start opensourcellmrouter
 ```
+
+```bash
+# Debian 12+ / Ubuntu 22.04+, from apt.cartercole.net; installs and starts a systemd service
+sudo curl -fsSLo /etc/apt/sources.list.d/cartercole.sources https://apt.cartercole.net/cartercole.sources
+sudo apt update && sudo apt install opensourcellmrouter
+```
+
+```bash
 cargo install opensourcellmrouter
 ```
+
+The packages run the router as a service on `127.0.0.1:8090`. Its config is
+`/etc/opensourcellmrouter/config.toml` (Homebrew: `$(brew --prefix)/etc/opensourcellmrouter/`),
+and API keys go in the `env` file beside it as `KEY=value` lines. Logs: `journalctl -u
+opensourcellmrouter -f` (apt) or `$(brew --prefix)/var/log/opensourcellmrouter.log` (brew).
 
 ---
 
@@ -346,6 +361,7 @@ enabled = true
 | Pipeline overview | [`docs/README.md`](docs/README.md) |
 | Examples | [`docs/examples.md`](docs/examples.md) |
 | Coding agents (Claude Code, Copilot CLI, Codex) | [`docs/coding-agents.md`](docs/coding-agents.md) |
+| Upstream health, failover, load balancing | [`docs/health.md`](docs/health.md) |
 | Security (`host`, `api_key_env`) | [`docs/security.md`](docs/security.md) |
 
 ---

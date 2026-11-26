@@ -16,10 +16,24 @@
 host      = "127.0.0.1"
 port      = 8090
 dashboard = true
+# Seconds before a non-streaming upstream call is abandoned with an error
+# (streaming responses are exempt). 0 disables the deadline. Default 300.
+# request_timeout_secs = 300
+# After an upstream failure, re-route up to this many times, avoiding what
+# failed (see docs/health.md). Default 2; 0 = fail fast. Streaming requests
+# only fail over before the first byte reaches the client.
+# failover_attempts = 2
 # Set host = "0.0.0.0" to accept connections from other machines (e.g. for
 # launch-coding-agent.sh's remote host:port use). The router won't start
 # that way without api_key_env — see docs/security.md.
 # api_key_env = "ROUTER_API_KEY"
+#
+# Or, for multiple named clients each with their own rate limit (replaces
+# api_key_env entirely when used — see docs/security.md):
+# [[server.api_keys]]
+# name             = "claude-code"
+# env              = "CLAUDE_CODE_KEY"
+# requests_per_min = 60
 
 [logging]
 enabled = true
@@ -27,6 +41,20 @@ path    = "logs/requests.jsonl"
 
 # OpenTelemetry traces/metrics/logs over OTLP/HTTP — see docs/telemetry.md.
 # Disabled by default; omit this section entirely to leave it off.
+# Upstream health: circuit breakers fed by traffic, plus probes that cost no
+# tokens (a GET of each provider's model list). See docs/health.md.
+# Per-provider rate limits go on the provider, e.g.
+#   rate_limit = { requests_per_minute = 20, requests_per_day = 50 }
+# Upstream Retry-After / x-ratelimit-* / anthropic-ratelimit-* headers are
+# followed either way. See docs/health.md#rate-limits.
+# [health]
+# enabled             = true
+# failure_threshold   = 3
+# base_cooldown_secs  = 30
+# max_cooldown_secs   = 600
+# probe_interval_secs = 30   # 0 = no probes
+# probe_timeout_secs  = 5
+
 # [telemetry]
 # enabled       = true
 # otlp_endpoint = "http://localhost:4318"
@@ -74,6 +102,7 @@ name               = "openai"
 format             = "openai"
 base_url           = "https://api.openai.com/v1"
 api_key_env        = "OPENAI_API_KEY"
+pricing_file       = "openai-prices.json"   # per-model prices, see scripts/fetch_openai_prices.py
 cost_per_1m_tokens = 5.0
 quality            = 90
 latency_ms         = 400
@@ -85,6 +114,7 @@ name               = "anthropic"
 format             = "anthropic"
 base_url           = "https://api.anthropic.com/v1"
 api_key_env        = "ANTHROPIC_API_KEY"
+pricing_file       = "anthropic-prices.json"   # per-model prices, see scripts/fetch_anthropic_prices.py
 cost_per_1m_tokens = 15.0
 quality            = 95
 latency_ms         = 600
@@ -100,6 +130,73 @@ cost_per_1m_tokens = 5.0
 quality            = 88
 latency_ms         = 500
 throughput_tokens_per_sec = 70
+
+# OpenRouter — OpenAI-compatible endpoint. Requires OPENROUTER_API_KEY in environment (.env).
+[[providers]]
+name               = "openrouter"
+format             = "openai"
+base_url           = "https://openrouter.ai/api/v1"
+api_key_env        = "OPENROUTER_API_KEY"
+cost_per_1m_tokens = 5.0
+quality            = 85
+latency_ms         = 700
+throughput_tokens_per_sec = 60
+
+# Google Gemini — NATIVE API (generateContent). Requires GEMINI_API_KEY (.env).
+# Unlocks native chat/streaming/tools/structured-outputs/reasoning, plus image
+# generation (POST /v1/images), embeddings (POST /v1/embeddings) and audio
+# (POST /v1/audio/speech and /v1/audio/transcriptions) on the one provider.
+# base_url is the Gemini root INCLUDING the version, with no /openai suffix.
+# pricing_file wires per-model prices for the price/fallback routers.
+[[providers]]
+name               = "gemini"
+format             = "google"
+base_url           = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env        = "GEMINI_API_KEY"
+pricing_file       = "gemini-prices.json"
+cost_per_1m_tokens = 1.0
+quality            = 92
+latency_ms         = 500
+throughput_tokens_per_sec = 80
+
+# Local Whisper for transcription — any OpenAI-compatible speech-to-text server
+# (e.g. faster-whisper-server, or whisper.cpp's server) works as a plain
+# `openai` provider; POST /v1/audio/transcriptions forwards to it unchanged.
+# Name the model your server serves (here "whisper-1") so requests route here.
+# [[providers]]
+# name        = "whisper"
+# format      = "openai"
+# base_url    = "http://127.0.0.1:9000/v1"   # your whisper server
+# # api_key_env = "WHISPER_API_KEY"          # if it requires one
+
+# ComfyUI image backend (image generation only; reached via POST /v1/images).
+# base_url is the ComfyUI root. The [providers.comfy] table names the model ids
+# clients call, the checkpoint to load, and the default sampler settings for the
+# built-in txt2img graph. Fill in your ComfyUI address and checkpoint filename.
+# [[providers]]
+# name     = "comfy"
+# format   = "comfy"
+# base_url = "http://100.116.142.112:8188"   # your ComfyUI host (tailnet/LAN)
+#   [providers.comfy]
+#   models          = ["sdxl", "comfy"]       # what clients pass as "model"
+#   checkpoint      = "sd_xl_base_1.0.safetensors"  # exact ComfyUI filename
+#   steps           = 25
+#   cfg             = 7.0
+#   sampler         = "dpmpp_2m"
+#   scheduler       = "karras"
+#   width           = 1024
+#   height          = 1024
+#   negative_prompt = "blurry, low quality"
+#   timeout_secs    = 180
+
+# ── decisions (Gemini Decisions API passthrough) ──────────────────────────────
+# Serves POST /v1/decisions, forwarding to Google's Decisions API with
+# x-goog-api-key (read from api_key_env, injected server-side). The Decisions
+# API is a structured classifier (calibrated probabilities), not a model router.
+[decisions]
+enabled     = false
+base_url    = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
 
 # ── classifiers ───────────────────────────────────────────────────────────────
 

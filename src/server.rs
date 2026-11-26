@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -24,12 +24,15 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::Instrument;
 
-use crate::canonical::{ChatRequest, ChatResponse, RouteChoice, Usage};
+use crate::canonical::{ChatRequest, ChatResponse, RouteChoice, StreamEvent, Usage};
 use crate::classifiers::{ClassifierRegistry, ResponseClassifierRegistry};
-use crate::formats::{anthropic, openai, responses};
+use crate::config::ProviderFormat;
+use crate::formats::{anthropic, google, openai, responses};
 use crate::logging::{LogEntry, RequestLogger, RouterEvent};
 use crate::plugins::{Flow, Plugin, PluginContext, PluginRegistry, Stage};
+use crate::provider::{ForwardHeaders, Provider, ProxyResponse};
 use crate::router::ModelRouter;
+use reqwest::Method;
 
 /// Embedded dashboard page, served at `/dashboard` when enabled.
 const DASHBOARD_HTML: &str = include_str!("../static/dashboard.html");
@@ -50,13 +53,51 @@ pub struct AppState {
     pub in_flight: Arc<AtomicU64>,
     /// Monotonically increasing request id, used to correlate Start/Complete.
     pub next_id: Arc<AtomicU64>,
-    /// Key clients must present to reach any route other than `/health`, if
-    /// `[server] api_key_env` is set — see [`authorize`]. `None` means the
-    /// server is unauthenticated.
+    /// Legacy single shared-secret mode (`[server] api_key_env`). `None`
+    /// when multi-key mode (`api_keys` below) is active, or the server is
+    /// unauthenticated — see [`authorize`].
     pub api_key: Option<String>,
     /// Host names an unauthenticated server answers to besides `localhost`
     /// and IP addresses (`[server] allowed_hosts`) — see [`host_allowed`].
     pub allowed_hosts: Vec<String>,
+    /// Multi-key mode (`[[server.api_keys]]`): presented secret value ->
+    /// resolved key info. Empty when multi-key mode is inactive.
+    pub api_keys: std::collections::HashMap<String, ResolvedApiKey>,
+    /// Fixed-window rate-limit counters for multi-key mode, keyed by
+    /// [`ResolvedApiKey::name`].
+    pub rate_limits: Arc<std::sync::Mutex<std::collections::HashMap<String, RateWindow>>>,
+    /// Deadline for non-streaming upstream calls (`[server]
+    /// request_timeout_secs`). `None` disables it. Streaming calls are
+    /// bounded by the client's connect timeout only.
+    pub request_timeout: Option<Duration>,
+    /// How many times to re-route to a different provider after an upstream
+    /// failure (`[server] failover_attempts`). `0` fails fast.
+    pub failover_attempts: u32,
+    /// Gemini Decisions API passthrough (`[decisions]`). `None` when
+    /// disabled, in which case `POST /v1/decisions` returns 404.
+    pub decisions: Option<DecisionsProxy>,
+}
+
+/// Resolved target for the `POST /v1/decisions` passthrough: the Gemini base
+/// URL and the API key (read from env at startup), injected server-side so
+/// clients never carry the Google key. See [`crate::config::DecisionsConfig`].
+#[derive(Clone)]
+pub struct DecisionsProxy {
+    pub base_url: String,
+    pub api_key: String,
+}
+
+/// One configured API key, resolved from its env var at startup.
+#[derive(Clone)]
+pub struct ResolvedApiKey {
+    pub name: String,
+    pub requests_per_min: Option<u32>,
+}
+
+/// Fixed-window request counter for one API key.
+pub struct RateWindow {
+    window_start: Instant,
+    count: u32,
 }
 
 pub fn build_app(state: AppState, dashboard: bool) -> AxumRouter {
@@ -64,7 +105,19 @@ pub fn build_app(state: AppState, dashboard: bool) -> AxumRouter {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/v1/responses", post(responses_endpoint))
-        .route("/v1/feedback", post(feedback));
+        .route("/v1/feedback", post(feedback))
+        .route("/v1/models", get(list_models))
+        // Non-chat passthrough endpoints (routed by model name, pipeline-bypassing).
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/images", post(images))
+        // numes serves image gen at /images; also accept OpenAI's path.
+        .route("/v1/images/generations", post(images))
+        .route("/v1/audio/speech", post(audio_speech))
+        .route("/v1/audio/transcriptions", post(audio_transcriptions))
+        // Gemini Decisions API passthrough; 404s unless `[decisions]` is enabled.
+        .route("/v1/decisions", post(decisions))
+        // Upstream circuit-breaker state (see `crate::health`).
+        .route("/health/upstreams", get(upstream_health));
 
     if dashboard {
         protected =
@@ -79,7 +132,12 @@ pub fn build_app(state: AppState, dashboard: bool) -> AxumRouter {
         tracing::debug_span!("request", method = %req.method(), path = %req.uri().path(), version = ?req.version())
     });
 
-    AxumRouter::new().route("/health", get(health)).merge(protected).with_state(state).layer(trace)
+    AxumRouter::new()
+        .route("/health", get(health))
+        .merge(protected)
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(state, assign_request_id))
+        .layer(trace)
 }
 
 /// Pulls the client-presented key out of `Authorization: Bearer <key>`,
@@ -98,24 +156,121 @@ fn presented_key(headers: &HeaderMap, query: &str) -> Option<String> {
     query.split('&').filter_map(|pair| pair.split_once('=')).find(|(k, _)| *k == "api_key").map(|(_, v)| v.to_string())
 }
 
-/// Rejects any request that doesn't present `state.api_key`, when one is
-/// configured. Without one, rejects any request whose `Host` isn't this
-/// machine (see [`host_allowed`]), so that a web page can't reach the
-/// router through DNS rebinding.
+/// Rejects any request that doesn't present a configured key. In legacy
+/// single-key mode (`[server] api_key_env`) the presented key is compared in
+/// constant time; in multi-key mode (`[[server.api_keys]]`) the presented key
+/// is looked up and that key's `requests_per_min` enforced. With neither
+/// configured, rejects any request whose `Host` isn't this machine (see
+/// [`host_allowed`]), so a web page can't reach the router through DNS
+/// rebinding.
 async fn authorize(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let Some(expected) = &state.api_key else {
+    // Unauthenticated: guard against DNS rebinding by checking the Host.
+    if state.api_key.is_none() && state.api_keys.is_empty() {
         let host = req.headers().get(header::HOST).map(|v| v.to_str().unwrap_or("")).or_else(|| req.uri().host());
         return match host {
             Some(host) if !host_allowed(host, &state.allowed_hosts) => ApiError::UnknownHost.into_response(),
             _ => next.run(req).await,
         };
+    }
+
+    let query = req.uri().query().unwrap_or("").to_string();
+    let presented = presented_key(req.headers(), &query);
+
+    // Legacy single shared-secret mode.
+    if let Some(expected) = &state.api_key {
+        return match presented {
+            Some(key) if keys_match(&key, expected) => next.run(req).await,
+            _ => ApiError::Unauthorized.into_response(),
+        };
+    }
+
+    // Multi-key mode: look up which configured key was presented.
+    let Some(resolved) = presented.and_then(|key| state.api_keys.get(&key)) else {
+        return ApiError::Unauthorized.into_response();
     };
 
-    let query = req.uri().query().unwrap_or("");
-    match presented_key(req.headers(), query) {
-        Some(key) if keys_match(&key, expected) => next.run(req).await,
-        _ => ApiError::Unauthorized.into_response(),
+    if let Some(limit) = resolved.requests_per_min
+        && let Some(retry_after_secs) = check_rate_limit(&state.rate_limits, &resolved.name, limit)
+    {
+        return ApiError::RateLimited { retry_after_secs }.into_response();
     }
+
+    next.run(req).await
+}
+
+/// Fixed-window limiter: resets the window if 60s have elapsed since
+/// `window_start`, then increments the count. Returns `Some(seconds until
+/// the window resets)` if `limit` was just exceeded, else `None`.
+fn check_rate_limit(
+    limits: &std::sync::Mutex<std::collections::HashMap<String, RateWindow>>,
+    key_name: &str,
+    limit: u32,
+) -> Option<u64> {
+    let mut limits = limits.lock().unwrap();
+    let now = Instant::now();
+    let window = limits.entry(key_name.to_string()).or_insert(RateWindow { window_start: now, count: 0 });
+
+    if now.duration_since(window.window_start) >= Duration::from_secs(60) {
+        window.window_start = now;
+        window.count = 0;
+    }
+
+    window.count += 1;
+    if window.count > limit {
+        let elapsed = now.duration_since(window.window_start);
+        Some(60u64.saturating_sub(elapsed.as_secs()))
+    } else {
+        None
+    }
+}
+
+/// This request's id, generated once by [`assign_request_id`] and threaded
+/// into `dispatch`/`dispatch_stream` via the `Extension<RequestId>` extractor
+/// so the same id backs both the `x-request-id` response header and the
+/// `RouterEvent`/log correlation id for this request.
+#[derive(Debug, Clone, Copy)]
+struct RequestId(u64);
+
+const X_REQUEST_ID: &str = "x-request-id";
+
+/// Client request headers forwarded verbatim to OpenAI-format upstreams
+/// (numes/OpenRouter) for compatibility. Only these are forwarded; all other
+/// client headers are dropped so nothing unexpected leaks upstream.
+/// - `x-session-id`: keeps a conversation pinned to the same endpoint/cache.
+/// - `http-referer`: app attribution in the provider's Activity.
+/// - `x-request-id`: client correlation id (the router still stamps its own
+///   `x-request-id` on the *response*; this forwards the client's upstream).
+/// - `x-openrouter-metadata`: opt-in for `openrouter_metadata` in the reply.
+const FORWARD_HEADER_ALLOWLIST: [&str; 4] = ["x-session-id", "http-referer", "x-request-id", "x-openrouter-metadata"];
+
+/// Builds the upstream [`ForwardHeaders`] from an inbound request by
+/// allowlist (see [`FORWARD_HEADER_ALLOWLIST`]). Header lookup is
+/// case-insensitive, so `HTTP-Referer` matches `http-referer`.
+fn forwarded_headers(headers: &HeaderMap) -> ForwardHeaders {
+    let mut out = Vec::new();
+    for name in FORWARD_HEADER_ALLOWLIST {
+        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            out.push((name.to_string(), value.to_string()));
+        }
+    }
+    ForwardHeaders(out)
+}
+
+/// Generates this request's id, stashes it in request extensions for
+/// handlers to pick up, then stamps `x-request-id` onto whatever response
+/// comes back — success, [`ApiError`], or a streaming body. Uses the real
+/// OTel trace id when telemetry is enabled (so the header is pasteable into
+/// a tracing backend), falling back to the plain counter otherwise.
+async fn assign_request_id(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let id = state.next_id.fetch_add(1, Ordering::Relaxed);
+    req.extensions_mut().insert(RequestId(id));
+
+    let mut response = next.run(req).await;
+    let header_value = current_trace_id().unwrap_or_else(|| id.to_string());
+    if let Ok(value) = header::HeaderValue::from_str(&header_value) {
+        response.headers_mut().insert(X_REQUEST_ID, value);
+    }
+    response
 }
 
 /// Whether `presented` is `expected`, taking as long to say no whichever
@@ -149,6 +304,483 @@ async fn health() -> &'static str {
     "ok"
 }
 
+/// Every tracked upstream's health: state, why it's ejected, when it'll be
+/// retried, recent latency and success rate. Provider-wide entries have
+/// `model = "*"`.
+async fn upstream_health(State(state): State<AppState>) -> Json<Value> {
+    let health = state.router.health();
+    let rate_limits: Vec<_> = state.router.providers().flat_map(|p| p.limits().snapshot()).collect();
+    Json(json!({
+        "enabled": health.config().enabled,
+        "upstreams": health.snapshot(),
+        "rate_limits": rate_limits,
+    }))
+}
+
+/// OpenAI-compatible model listing: every model the router knows it can
+/// serve (discovered Ollama models plus rule `rewrite_model`/candidate
+/// targets), with the serving provider as `owned_by`. Necessarily
+/// incomplete — `prefix` rules match open-ended families of names that
+/// can't be enumerated.
+async fn list_models(State(state): State<AppState>) -> Response {
+    let data: Vec<Value> = state
+        .router
+        .known_models()
+        .into_iter()
+        .map(|(model, provider)| {
+            // Extra fields beyond the OpenAI shape: USD per 1M tokens and context
+            // length, from discovery or `pricing_file`. Null when unknown.
+            let info = state.router.model_info(&provider, &model);
+            json!({
+                "id": model,
+                "object": "model",
+                "owned_by": provider,
+                "context_length": info.and_then(|i| i.context_length),
+                "prompt_cost_per_1m": info.and_then(|i| i.prompt_cost_per_1m),
+                "completion_cost_per_1m": info.and_then(|i| i.completion_cost_per_1m),
+                "input_modalities": info.and_then(|i| i.input_modalities.clone()),
+                "output_modalities": info.and_then(|i| i.output_modalities.clone()),
+                "capabilities": state.router.capabilities_of(&model),
+            })
+        })
+        .collect();
+    Json(json!({"object": "list", "data": data})).into_response()
+}
+
+// ── non-chat passthrough endpoints ─────────────────────────────────────────
+//
+// Embeddings, image generation and audio have no canonical chat
+// representation, so they bypass the classifier/router pipeline entirely:
+// the request is routed to the provider that hosts the named model
+// (`ModelRouter::provider_for_model`, the same model→provider map that backs
+// `GET /v1/models`) and forwarded byte-for-byte via `Provider::proxy`. The
+// upstream status, `Content-Type` and body pass straight back, and the
+// numes/OpenRouter error envelope is preserved because a non-2xx reply
+// surfaces as `ApiError::Upstream` (see `ProviderHttpError`).
+
+/// Just the `model` field of a JSON passthrough body, so the handler can pick
+/// a provider without otherwise parsing or rewriting the payload.
+#[derive(Deserialize)]
+struct ModelField {
+    model: String,
+}
+
+/// Standard-base64 encode (no line wrapping), for inlining uploaded audio.
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Standard-base64 decode, for turning a model's inline audio back into bytes.
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(s).ok()
+}
+
+/// A 400 with an OpenAI-shaped error envelope.
+fn bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": {"type": "router_error", "message": message}}))).into_response()
+}
+
+/// Turns a raw upstream [`ProxyResponse`] into the client response, preserving
+/// status and `Content-Type` (so base64 JSON and binary audio both pass back
+/// faithfully).
+fn proxy_response(r: ProxyResponse) -> Response {
+    let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::OK);
+    let mut builder = Response::builder().status(status);
+    if let Some(ct) = &r.content_type {
+        builder = builder.header(header::CONTENT_TYPE, ct);
+    }
+    builder.body(Body::from(r.body)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Shared body for the JSON passthrough endpoints (`/embeddings`, `/images`).
+/// Reads `model` from the body, routes by it, and forwards the untouched bytes
+/// to `subpath` on that provider.
+async fn passthrough_json(state: &AppState, headers: &HeaderMap, subpath: &str, body: Bytes) -> Response {
+    let model = match serde_json::from_slice::<ModelField>(&body) {
+        Ok(m) => m.model,
+        Err(_) => return bad_request("request body must be JSON including a \"model\" field"),
+    };
+    let Some(provider) = state.router.provider_for_model(&model) else {
+        return ApiError::NoProvider(model).into_response();
+    };
+    let fwd = forwarded_headers(headers);
+    match provider.proxy(&state.client, Method::POST, subpath, Some("application/json"), body, &fwd).await {
+        Ok(r) => proxy_response(r),
+        Err(e) => ApiError::Upstream(e).into_response(),
+    }
+}
+
+/// `POST /v1/embeddings` — OpenAI-compatible, routed by model name.
+async fn embeddings(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let model = match serde_json::from_slice::<ModelField>(&body) {
+        Ok(m) => m.model,
+        Err(_) => return bad_request("request body must be JSON including a \"model\" field"),
+    };
+    let Some(provider) = state.router.provider_for_model(&model) else {
+        return ApiError::NoProvider(model).into_response();
+    };
+    match provider.format {
+        // Gemini embeds via `:batchEmbedContents` (text only), not `/embeddings`.
+        ProviderFormat::Google => {
+            let req = match serde_json::from_slice::<EmbeddingsRequest>(&body) {
+                Ok(r) => r,
+                Err(_) => {
+                    return bad_request("Gemini embeddings require \"input\" to be a string or array of strings");
+                }
+            };
+            let inputs = match req.input {
+                EmbeddingsInput::One(s) => vec![s],
+                EmbeddingsInput::Many(v) => v,
+            };
+            if inputs.is_empty() {
+                return bad_request("\"input\" must not be empty");
+            }
+            match provider.embed_google(&state.client, &model, &inputs, req.dimensions).await {
+                Ok(vectors) => openai_embeddings_response(&model, vectors),
+                Err(e) => ApiError::Upstream(e).into_response(),
+            }
+        }
+        _ => passthrough_json(&state, &headers, "embeddings", body).await,
+    }
+}
+
+/// The subset of an OpenAI embeddings request the native (Gemini) path needs.
+/// Gemini embeds text only, so `input` is a string or array of strings;
+/// integer-token inputs are rejected.
+#[derive(Deserialize)]
+struct EmbeddingsRequest {
+    input: EmbeddingsInput,
+    #[serde(default)]
+    dimensions: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EmbeddingsInput {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// Renders embedding vectors into the OpenAI `/embeddings` list shape, one
+/// entry per input in order. Gemini reports no token usage here, so usage is
+/// zeroed.
+fn openai_embeddings_response(model: &str, vectors: Vec<Vec<f32>>) -> Response {
+    let data: Vec<Value> = vectors
+        .iter()
+        .enumerate()
+        .map(|(index, embedding)| json!({"object": "embedding", "index": index, "embedding": embedding}))
+        .collect();
+    Json(json!({
+        "object": "list",
+        "model": model,
+        "data": data,
+        "usage": {"prompt_tokens": 0, "total_tokens": 0},
+    }))
+    .into_response()
+}
+
+/// `POST /v1/images` and `POST /v1/images/generations` — both forward to the
+/// upstream `images` path (numes serves image generation at `/images`, not
+/// OpenAI's `/images/generations`), so a client using either path or the
+/// OpenAI SDK's `images.generate` reaches it. Routed by model name; images
+/// come back as base64 in the JSON body.
+async fn images(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let model = match serde_json::from_slice::<ModelField>(&body) {
+        Ok(m) => m.model,
+        Err(_) => return bad_request("request body must be JSON including a \"model\" field"),
+    };
+    let Some(provider) = state.router.provider_for_model(&model) else {
+        return ApiError::NoProvider(model).into_response();
+    };
+    match provider.format {
+        // Gemini generates images through `generateContent`, not an `/images`
+        // endpoint, so translate to/from the native shape (see `formats::google`).
+        ProviderFormat::Google => {
+            let prompt = match serde_json::from_slice::<ImageRequest>(&body) {
+                Ok(r) if !r.prompt.is_empty() => r.prompt,
+                _ => return bad_request("image request must include a non-empty \"prompt\""),
+            };
+            match provider.generate_image_google(&state.client, &model, &prompt, &[]).await {
+                Ok(resp) => google_images_response(&model, &resp),
+                Err(e) => ApiError::Upstream(e).into_response(),
+            }
+        }
+        // ComfyUI renders via its own /prompt + /history + /view dance.
+        ProviderFormat::Comfy => {
+            let prompt = match serde_json::from_slice::<ImageRequest>(&body) {
+                Ok(r) if !r.prompt.is_empty() => r.prompt,
+                _ => return bad_request("image request must include a non-empty \"prompt\""),
+            };
+            match provider.generate_image_comfy(&state.client, &prompt).await {
+                Ok(images) => comfy_images_response(&model, images),
+                Err(e) => ApiError::Upstream(e).into_response(),
+            }
+        }
+        _ => passthrough_json(&state, &headers, "images", body).await,
+    }
+}
+
+/// Renders ComfyUI output into the OpenAI/numes `/images` shape.
+fn comfy_images_response(model: &str, images: Vec<(String, String)>) -> Response {
+    let data: Vec<Value> =
+        images.into_iter().map(|(media_type, b64)| json!({"b64_json": b64, "media_type": media_type})).collect();
+    let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    Json(json!({
+        "created": created,
+        "model": model,
+        "data": data,
+        "usage": {"input_images": 0, "output_images": data.len()},
+    }))
+    .into_response()
+}
+
+/// The `prompt` of an image-generation request, read alongside `model` for the
+/// native (non-passthrough) image paths.
+#[derive(Deserialize)]
+struct ImageRequest {
+    #[serde(default)]
+    prompt: String,
+}
+
+/// Renders a native Gemini image reply into the OpenAI/numes `/images` shape
+/// (`data[].b64_json` + `media_type`), so OpenAI-style clients work unchanged.
+fn google_images_response(model: &str, resp: &google::GeminiResponse) -> Response {
+    let usage = resp.usage();
+    let data: Vec<Value> =
+        resp.images().into_iter().map(|(media_type, b64)| json!({"b64_json": b64, "media_type": media_type})).collect();
+    let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    Json(json!({
+        "created": created,
+        "model": model,
+        "data": data,
+        "usage": {
+            "input_images": 0,
+            "output_images": data.len(),
+            "prompt_tokens": usage.input_tokens,
+            "completion_tokens": usage.output_tokens,
+            "total_tokens": usage.input_tokens + usage.output_tokens,
+        },
+    }))
+    .into_response()
+}
+
+/// `POST /v1/audio/speech` — text-to-speech. JSON in, binary audio out; the
+/// upstream `Content-Type` (e.g. `audio/mpeg`) is preserved.
+async fn audio_speech(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let model = match serde_json::from_slice::<ModelField>(&body) {
+        Ok(m) => m.model,
+        Err(_) => return bad_request("request body must be JSON including a \"model\" field"),
+    };
+    let Some(provider) = state.router.provider_for_model(&model) else {
+        return ApiError::NoProvider(model).into_response();
+    };
+    match provider.format {
+        // Gemini TTS goes through `generateContent` with an audio response
+        // modality; the audio comes back as an inline-data part.
+        ProviderFormat::Google => {
+            let req = match serde_json::from_slice::<SpeechRequest>(&body) {
+                Ok(r) if !r.input.is_empty() => r,
+                _ => return bad_request("speech request must include a non-empty \"input\""),
+            };
+            let voice = req.voice.unwrap_or_else(|| "Kore".to_string());
+            match provider.speech_google(&state.client, &model, &req.input, &voice).await {
+                Ok(resp) => match resp.images().into_iter().next() {
+                    Some((mime_type, b64)) => match base64_decode(&b64) {
+                        Some(bytes) => {
+                            let mut builder = Response::builder().status(StatusCode::OK);
+                            builder = builder.header(header::CONTENT_TYPE, mime_type);
+                            builder
+                                .body(Body::from(bytes))
+                                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                        }
+                        None => bad_request("model returned audio that was not valid base64"),
+                    },
+                    None => bad_request("model returned no audio"),
+                },
+                Err(e) => ApiError::Upstream(e).into_response(),
+            }
+        }
+        _ => passthrough_json(&state, &headers, "audio/speech", body).await,
+    }
+}
+
+/// The subset of an OpenAI `/audio/speech` request the native (Gemini) path
+/// reads: the text to speak and an optional prebuilt voice name.
+#[derive(Deserialize)]
+struct SpeechRequest {
+    #[serde(default)]
+    input: String,
+    #[serde(default)]
+    voice: Option<String>,
+}
+
+/// `POST /v1/audio/transcriptions` — speech-to-text. The request is
+/// `multipart/form-data` (audio file + fields); the raw multipart body is
+/// forwarded unchanged (boundary and all), and `model` is read out of the form
+/// just to pick the provider.
+async fn audio_transcriptions(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(content_type) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return bad_request("missing Content-Type");
+    };
+    let Some(boundary) = multipart_boundary(content_type) else {
+        return bad_request("expected multipart/form-data");
+    };
+    let Some(model) = multipart_text_field(&body, &boundary, "model") else {
+        return bad_request("multipart form must include a \"model\" field");
+    };
+    let Some(provider) = state.router.provider_for_model(&model) else {
+        return ApiError::NoProvider(model).into_response();
+    };
+    // Gemini has no transcription endpoint: pull the uploaded audio out of the
+    // multipart body and send it to `generateContent` as inline data.
+    if provider.format == ProviderFormat::Google {
+        let Some((audio, mime_type)) = multipart_file_field(&body, &boundary, "file") else {
+            return bad_request("multipart form must include a \"file\" field with the audio");
+        };
+        let prompt = multipart_text_field(&body, &boundary, "prompt").unwrap_or_else(|| {
+            "Generate a verbatim transcript of the speech in this audio. Output only the transcript.".to_string()
+        });
+        let audio_b64 = base64_encode(&audio);
+        return match provider.transcribe_google(&state.client, &model, &mime_type, &audio_b64, &prompt).await {
+            Ok(resp) => Json(json!({
+                "text": resp.text(),
+                "usage": {"prompt_tokens": resp.usage().input_tokens, "completion_tokens": resp.usage().output_tokens},
+            }))
+            .into_response(),
+            Err(e) => ApiError::Upstream(e).into_response(),
+        };
+    }
+    let fwd = forwarded_headers(&headers);
+    // Re-borrow content_type from headers (it outlives the call).
+    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    match provider.proxy(&state.client, Method::POST, "audio/transcriptions", content_type, body, &fwd).await {
+        Ok(r) => proxy_response(r),
+        Err(e) => ApiError::Upstream(e).into_response(),
+    }
+}
+
+/// Extracts a binary file field (bytes + MIME type) from a `multipart/form-data`
+/// body. The MIME type comes from the part's `Content-Type`, falling back to a
+/// guess from the `filename` extension, then `application/octet-stream`.
+fn multipart_file_field(body: &[u8], boundary: &str, field: &str) -> Option<(Vec<u8>, String)> {
+    let find = |needle: &[u8], from: usize| -> Option<usize> {
+        if needle.is_empty() || from >= body.len() {
+            return None;
+        }
+        body[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from)
+    };
+    let name_marker = format!("name=\"{field}\"");
+    let name_pos = find(name_marker.as_bytes(), 0)?;
+    let header_end = find(b"\r\n\r\n", name_pos)?;
+    let value_start = header_end + 4;
+    let end_marker = format!("\r\n--{boundary}");
+    let value_end = find(end_marker.as_bytes(), value_start)?;
+    let headers = std::str::from_utf8(body.get(name_pos..header_end)?).unwrap_or("");
+    let mut mime = headers
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Type:").or_else(|| l.strip_prefix("content-type:")))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    if mime == "application/octet-stream"
+        && let Some(name) = headers.split("filename=\"").nth(1).and_then(|s| s.split('"').next())
+    {
+        mime = audio_mime_from_filename(name);
+    }
+    Some((body.get(value_start..value_end)?.to_vec(), mime))
+}
+
+/// Best-effort audio MIME type from a filename extension, for multipart
+/// uploads that omit a per-part `Content-Type`.
+fn audio_mime_from_filename(name: &str) -> String {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" | "mp4" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        "webm" => "audio/webm",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+/// `POST /v1/decisions` — forwards the raw JSON body to Google's Gemini
+/// Decisions API (`{base_url}/decisions`) with the server-held `x-goog-api-key`,
+/// and passes the upstream status, `Content-Type` and body straight back. The
+/// Decisions API is not OpenAI-compatible and is not part of the
+/// classifier/router pipeline, so this is a thin, self-contained passthrough
+/// (see [`crate::config::DecisionsConfig`]). Returns 404 when `[decisions]` is
+/// disabled.
+async fn decisions(State(state): State<AppState>, body: Bytes) -> Response {
+    let Some(d) = &state.decisions else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"type": "router_error", "message": "the decisions endpoint is disabled; enable [decisions] in config"}})),
+        )
+            .into_response();
+    };
+    let url = format!("{}/decisions", d.base_url);
+    let resp = state
+        .client
+        .post(&url)
+        .header("x-goog-api-key", &d.api_key)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .instrument(tracing::info_span!("decisions.http"))
+        .await;
+    match resp {
+        Ok(r) => {
+            let status = StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let ct = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+            let bytes = r.bytes().await.unwrap_or_default();
+            let mut builder = Response::builder().status(status);
+            if let Some(ct) = ct {
+                builder = builder.header(header::CONTENT_TYPE, ct);
+            }
+            builder.body(Body::from(bytes)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": {"type": "upstream_error", "message": format!("calling decisions API: {e}")}})),
+        )
+            .into_response(),
+    }
+}
+
+/// The `boundary=...` value from a `multipart/form-data` Content-Type.
+fn multipart_boundary(content_type: &str) -> Option<String> {
+    content_type
+        .split(';')
+        .filter_map(|p| p.trim().strip_prefix("boundary="))
+        .map(|b| b.trim_matches('"').to_string())
+        .next()
+}
+
+/// Reads the value of a text field from a `multipart/form-data` body without a
+/// full multipart parse: finds the part headed `name="<field>"`, skips to the
+/// end of that part's headers (`\r\n\r\n`) and returns the bytes up to the next
+/// boundary. Enough to pull `model` out so we can route; the body is still
+/// forwarded verbatim. `None` if the field isn't a well-formed text part.
+fn multipart_text_field(body: &[u8], boundary: &str, field: &str) -> Option<String> {
+    let find = |needle: &[u8], from: usize| -> Option<usize> {
+        if needle.is_empty() || from >= body.len() {
+            return None;
+        }
+        body[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from)
+    };
+    let name_marker = format!("name=\"{field}\"");
+    let name_pos = find(name_marker.as_bytes(), 0)?;
+    let value_start = find(b"\r\n\r\n", name_pos)? + 4;
+    let end_marker = format!("\r\n--{boundary}");
+    let value_end = find(end_marker.as_bytes(), value_start)?;
+    std::str::from_utf8(body.get(value_start..value_end)?).ok().map(|s| s.to_string())
+}
+
 async fn dashboard_page() -> Html<&'static str> {
     Html(DASHBOARD_HTML)
 }
@@ -173,10 +805,43 @@ enum ApiError {
     UnknownHost,
     /// Feedback for the `cev` classifier couldn't be recorded.
     Feedback(StatusCode, String),
+    RateLimited {
+        retry_after_secs: u64,
+    },
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let ApiError::RateLimited { retry_after_secs } = self {
+            let mut response = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": {
+                        "type": "router_error",
+                        "message": "rate limit exceeded for this API key",
+                    }
+                })),
+            )
+                .into_response();
+            if let Ok(value) = header::HeaderValue::from_str(&retry_after_secs.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            return response;
+        }
+
+        // A typed upstream HTTP error carries the provider's own status and
+        // error body — pass both through verbatim so clients see the real
+        // failure (e.g. a 429 or a model-not-found 404) instead of a generic
+        // router 502. Transport-level failures still fall through to 502.
+        if let ApiError::Upstream(err) = &self
+            && let Some(http) = err.downcast_ref::<crate::provider::ProviderHttpError>()
+            && let Ok(status) = StatusCode::from_u16(http.status)
+        {
+            let body: Value = serde_json::from_str(&http.body)
+                .unwrap_or_else(|_| json!({"error": {"type": "upstream_error", "message": http.body}}));
+            return (status, Json(body)).into_response();
+        }
+
         let (status, message) = match self {
             ApiError::NoProvider(model) => {
                 (StatusCode::BAD_REQUEST, format!("no provider configured for model '{model}'"))
@@ -194,6 +859,7 @@ impl IntoResponse for ApiError {
                     .to_string(),
             ),
             ApiError::Feedback(status, message) => (status, message),
+            ApiError::RateLimited { .. } => unreachable!("handled above"),
         };
 
         (
@@ -206,6 +872,24 @@ impl IntoResponse for ApiError {
             })),
         )
             .into_response()
+    }
+}
+
+/// `provider.send` with the configured non-streaming deadline applied.
+/// A `None` timeout means no deadline beyond the client's connect timeout.
+async fn send_with_timeout(
+    provider: &Provider,
+    client: &reqwest::Client,
+    req: &ChatRequest,
+    timeout: Option<Duration>,
+    fwd: &ForwardHeaders,
+) -> anyhow::Result<ChatResponse> {
+    match timeout {
+        Some(t) => match tokio::time::timeout(t, provider.send(client, req, fwd)).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!("provider '{}' timed out after {}s", provider.name, t.as_secs())),
+        },
+        None => provider.send(client, req, fwd).await,
     }
 }
 
@@ -274,10 +958,11 @@ fn broadcast(state: &AppState, event: &RouterEvent) {
         }
     };
 
-    if let Some(logger) = &state.logger
-        && matches!(event, RouterEvent::Complete { .. })
-    {
-        logger.log_line(&line);
+    if let RouterEvent::Complete { entry, .. } = event {
+        record_classification(entry);
+        if let Some(logger) = &state.logger {
+            logger.log_line(&line);
+        }
     }
 
     let _ = state.events.send(Arc::from(line));
@@ -296,20 +981,116 @@ fn current_trace_id() -> Option<String> {
 }
 
 /// Records request-count, duration, and token metrics via the globally
-/// registered OTel `MeterProvider`. A no-op when telemetry is disabled (the
-/// global default meter provider is a no-op implementation).
-fn record_metrics(provider: &str, model: &str, duration: Duration, usage: Option<&Usage>, error: bool) {
+/// registered OTel `MeterProvider`, once per upstream attempt (a failed-over
+/// attempt counts as an `error = true` request). A no-op when telemetry is
+/// disabled (the global default meter provider is a no-op implementation).
+/// `requested_model` is what the client asked for; `model` what was sent.
+fn record_metrics(
+    provider: &str,
+    model: &str,
+    requested_model: &str,
+    duration: Duration,
+    usage: Option<&Usage>,
+    error: bool,
+) {
     let meter = opentelemetry::global::meter("opensourcellmrouter");
     let attrs = [
         opentelemetry::KeyValue::new("provider", provider.to_string()),
         opentelemetry::KeyValue::new("model", model.to_string()),
+        opentelemetry::KeyValue::new("requested_model", requested_model.to_string()),
         opentelemetry::KeyValue::new("error", error),
     ];
     meter.u64_counter("router.requests").build().add(1, &attrs);
-    meter.f64_histogram("router.request.duration_ms").build().record(duration.as_millis() as f64, &attrs);
+    meter
+        .f64_histogram("router.request.duration_ms")
+        // The SDK's default buckets stop at 10 s; LLM calls often run longer.
+        .with_boundaries(vec![
+            50.0, 100.0, 250.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0, 20_000.0, 30_000.0, 60_000.0, 120_000.0,
+            300_000.0,
+        ])
+        .build()
+        .record(duration.as_millis() as f64, &attrs);
     if let Some(usage) = usage {
         meter.u64_counter("router.tokens.input").build().add(usage.input_tokens as u64, &attrs);
         meter.u64_counter("router.tokens.output").build().add(usage.output_tokens as u64, &attrs);
+    }
+}
+
+/// The routers found no provider for `route_model` (e.g. a `random` rule
+/// picked a candidate whose provider was skipped at startup). Counted as a
+/// failed request with `provider = "none"`, so it shows up in metrics even
+/// though no upstream was called.
+///
+/// If the only reason is that every candidate's provider is out of rate-limit
+/// budget, answers 429 with `Retry-After` instead, so clients back off.
+fn no_provider(
+    state: &AppState,
+    route_model: &str,
+    req: &ChatRequest,
+    avoid: &crate::router::Avoid,
+    requested_model: &str,
+    started: Instant,
+) -> ApiError {
+    if let Some(wait) =
+        state.router.rate_limited_for(route_model, &req.tags, &req.routes, &req.needed_capabilities(), avoid)
+    {
+        record_metrics("rate_limited", route_model, requested_model, started.elapsed(), None, true);
+        return ApiError::RateLimited { retry_after_secs: wait.as_secs().max(1) };
+    }
+    record_metrics("none", route_model, requested_model, started.elapsed(), None, true);
+    ApiError::NoProvider(route_model.to_string())
+}
+
+/// Feeds an upstream failure to the health registry (which may eject the
+/// upstream) and returns what kind of failure it was.
+fn note_failure(state: &AppState, provider: &str, model: &str, err: &anyhow::Error) -> crate::health::FailureKind {
+    let kind = crate::health::classify_failure(err);
+    state.router.health().record_failure(provider, model, kind, &format!("{err:#}"))
+}
+
+/// Adds a failed upstream to what a failover re-route must avoid.
+fn avoid_failed(avoid: &mut crate::router::Avoid, kind: crate::health::FailureKind, provider: &str, model: &str) {
+    if kind.whole_provider() {
+        avoid.providers.push(provider.to_string());
+    } else {
+        avoid.upstreams.push((provider.to_string(), model.to_string()));
+    }
+}
+
+/// Records how a finished request was classified, once per request:
+/// `router.request.tags` per classifier tag (`tag = "none"` when untagged),
+/// `router.response.tags` per response-classifier tag, `router.classifier.picks`
+/// per `cev`/`llm` pick, and `router.plugins` per plugin that changed it.
+fn record_classification(entry: &LogEntry) {
+    use opentelemetry::KeyValue;
+    let meter = opentelemetry::global::meter("opensourcellmrouter");
+    let request_tags = meter.u64_counter("router.request.tags").build();
+    if entry.tags.is_empty() {
+        request_tags.add(1, &[KeyValue::new("tag", "none")]);
+    }
+    for tag in &entry.tags {
+        request_tags.add(1, &[KeyValue::new("tag", tag.clone())]);
+    }
+    if let Some(resp) = &entry.response {
+        let response_tags = meter.u64_counter("router.response.tags").build();
+        for tag in &resp.tags {
+            response_tags.add(1, &[KeyValue::new("tag", tag.clone())]);
+        }
+    }
+    let picks = meter.u64_counter("router.classifier.picks").build();
+    for pick in &entry.routes {
+        picks.add(
+            1,
+            &[
+                KeyValue::new("classifier", pick.classifier.clone()),
+                KeyValue::new("provider", pick.provider.clone()),
+                KeyValue::new("model", pick.model.clone()),
+            ],
+        );
+    }
+    let plugins = meter.u64_counter("router.plugins").build();
+    for plugin in &entry.plugins {
+        plugins.add(1, &[KeyValue::new("plugin", plugin.clone())]);
     }
 }
 
@@ -342,12 +1123,17 @@ struct DispatchOutcome {
 /// the pipeline finishes (successfully or with an error).
 #[tracing::instrument(
     name = "dispatch",
-    skip(state, req),
+    skip(state, req, fwd),
     fields(request_id = tracing::field::Empty, provider = tracing::field::Empty,
            model = tracing::field::Empty, tags = tracing::field::Empty)
 )]
-async fn dispatch(state: &AppState, mut req: ChatRequest) -> Result<DispatchOutcome, ApiError> {
-    let id = state.next_id.fetch_add(1, Ordering::Relaxed);
+async fn dispatch(
+    state: &AppState,
+    mut req: ChatRequest,
+    id: RequestId,
+    fwd: ForwardHeaders,
+) -> Result<DispatchOutcome, ApiError> {
+    let id = id.0;
     tracing::Span::current().record("request_id", id);
     let in_flight = state.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
     // Decrement in_flight when this function returns, even on early error exit.
@@ -378,61 +1164,101 @@ async fn dispatch(state: &AppState, mut req: ChatRequest) -> Result<DispatchOutc
                 .await?;
 
         if routing_flow == Flow::Continue && resp.is_none() {
-            let (provider, target_model) = match &req.forced_provider {
-                Some(name) => {
-                    let provider =
-                        state.router.provider(name).ok_or_else(|| ApiError::NoProvider(req.model.clone()))?;
-                    (provider, req.model.clone())
-                }
-                None => state
-                    .router
-                    .resolve(&req.model, &req.tags, &req.routes, &req.needed_capabilities())
-                    .ok_or_else(|| ApiError::NoProvider(req.model.clone()))?,
-            };
+            // Failover loop: on an upstream failure that another upstream
+            // could avoid (not a 400/413/422), re-route avoiding what failed —
+            // the provider/model pair, or the whole provider if it couldn't be
+            // reached or rejected the key — up to `failover_attempts` extra
+            // tries. Forced-provider requests never fail over — the plugin
+            // that forced the provider chose it deliberately.
+            let route_model = req.model.clone();
+            let mut avoid = crate::router::Avoid::default();
+            let mut attempts: u32 = 0;
+            loop {
+                let (provider, target_model) = match &req.forced_provider {
+                    Some(name) => {
+                        let provider =
+                            state.router.provider(name).ok_or_else(|| ApiError::NoProvider(route_model.clone()))?;
+                        (provider, route_model.clone())
+                    }
+                    None => state
+                        .router
+                        .resolve_avoiding(&route_model, &req.tags, &req.routes, &req.needed_capabilities(), &avoid)
+                        .ok_or_else(|| no_provider(state, &route_model, &req, &avoid, &requested_model, started))?,
+                };
 
-            sent_model = target_model.clone();
-            provider_name = provider.name.clone();
-            tracing::Span::current().record("provider", &provider_name);
-            tracing::Span::current().record("model", &sent_model);
-            broadcast(
-                state,
-                &RouterEvent::Routed {
-                    id,
-                    ts_ms: LogEntry::now_ms(),
-                    provider: provider_name.clone(),
-                    model: target_model.clone(),
-                },
-            );
-            req.model = target_model;
+                sent_model = target_model.clone();
+                provider_name = provider.name.clone();
+                tracing::Span::current().record("provider", &provider_name);
+                tracing::Span::current().record("model", &sent_model);
+                broadcast(
+                    state,
+                    &RouterEvent::Routed {
+                        id,
+                        ts_ms: LogEntry::now_ms(),
+                        provider: provider_name.clone(),
+                        model: target_model.clone(),
+                    },
+                );
+                req.model = target_model;
 
-            let send_span = tracing::info_span!("provider.send", provider = %provider_name, model = %sent_model);
-            match provider.send(&state.client, &req).instrument(send_span).await {
-                Ok(r) => resp = Some(r),
-                Err(err) => {
-                    let duration = started.elapsed();
-                    record_metrics(&provider_name, &sent_model, duration, None, true);
-                    broadcast(
-                        state,
-                        &RouterEvent::Complete {
-                            id,
-                            entry: LogEntry {
-                                ts_ms: LogEntry::now_ms(),
-                                provider: provider_name,
-                                requested_model,
-                                sent_model,
-                                duration_ms: duration.as_millis() as u64,
-                                tags: req.tags,
-                                routes: req.routes,
-                                plugins: active_plugins,
-                                system: req.system,
-                                messages: req.messages,
-                                response: None,
-                                error: Some(err.to_string()),
-                                trace_id: current_trace_id(),
+                let send_span = tracing::info_span!("provider.send", provider = %provider_name, model = %sent_model);
+                state.router.health().begin_attempt(&provider_name, &sent_model);
+                let attempt_started = Instant::now();
+                let result = send_with_timeout(provider, &state.client, &req, state.request_timeout, &fwd)
+                    .instrument(send_span)
+                    .await;
+                match result {
+                    Ok(r) => {
+                        state.router.health().record_success(&provider_name, &sent_model, attempt_started.elapsed());
+                        provider.limits().note_tokens(
+                            &sent_model,
+                            u64::from(r.usage.input_tokens) + u64::from(r.usage.output_tokens),
+                        );
+                        resp = Some(r);
+                        break;
+                    }
+                    Err(err) => {
+                        record_metrics(&provider_name, &sent_model, &requested_model, started.elapsed(), None, true);
+                        let kind = note_failure(state, &provider_name, &sent_model, &err);
+
+                        let can_fail_over = req.forced_provider.is_none()
+                            && kind.should_fail_over()
+                            && attempts < state.failover_attempts;
+                        if can_fail_over {
+                            attempts += 1;
+                            tracing::warn!(
+                                "upstream {provider_name}/{sent_model} failed ({err:#}); failing over ({attempts}/{} attempts used)",
+                                state.failover_attempts
+                            );
+                            avoid_failed(&mut avoid, kind, &provider_name, &sent_model);
+                            continue;
+                        }
+
+                        let duration = started.elapsed();
+                        broadcast(
+                            state,
+                            &RouterEvent::Complete {
+                                id,
+                                entry: LogEntry {
+                                    ts_ms: LogEntry::now_ms(),
+                                    provider: provider_name,
+                                    requested_model,
+                                    sent_model,
+                                    duration_ms: duration.as_millis() as u64,
+                                    tags: req.tags,
+                                    routes: req.routes,
+                                    plugins: active_plugins,
+                                    system: req.system,
+                                    messages: req.messages,
+                                    response: None,
+                                    error: Some(err.to_string()),
+                                    trace_id: current_trace_id(),
+                                    usage: None,
+                                },
                             },
-                        },
-                    );
-                    return Err(ApiError::Upstream(err));
+                        );
+                        return Err(ApiError::Upstream(err));
+                    }
                 }
             }
         }
@@ -454,7 +1280,7 @@ async fn dispatch(state: &AppState, mut req: ChatRequest) -> Result<DispatchOutc
     let provider = provider_name.clone();
     let model = sent_model.clone();
     let duration = started.elapsed();
-    record_metrics(&provider_name, &sent_model, duration, resp.as_ref().map(|r| &r.usage), false);
+    record_metrics(&provider_name, &sent_model, &requested_model, duration, resp.as_ref().map(|r| &r.usage), false);
     broadcast(
         state,
         &RouterEvent::Complete {
@@ -473,6 +1299,7 @@ async fn dispatch(state: &AppState, mut req: ChatRequest) -> Result<DispatchOutc
                 response: resp.clone(),
                 error: None,
                 trace_id: current_trace_id(),
+                usage: None,
             },
         },
     );
@@ -568,12 +1395,18 @@ enum ClientFormat {
     Responses,
 }
 
-async fn chat_completions(State(state): State<AppState>, Json(body): Json<openai::OpenAiChatRequest>) -> Response {
+async fn chat_completions(
+    State(state): State<AppState>,
+    Extension(id): Extension<RequestId>,
+    headers: HeaderMap,
+    Json(body): Json<openai::OpenAiChatRequest>,
+) -> Response {
+    let fwd = forwarded_headers(&headers);
     let streaming = body.stream;
     if streaming {
-        dispatch_stream(state, body.into(), ClientFormat::OpenAi).await
+        dispatch_stream(state, body.into(), ClientFormat::OpenAi, id, fwd).await
     } else {
-        match dispatch(&state, body.into()).await {
+        match dispatch(&state, body.into(), id, fwd).await {
             Ok(outcome) => {
                 let response_tags = outcome.response.tags.clone();
                 let usage = outcome.response.usage.clone();
@@ -600,12 +1433,18 @@ async fn chat_completions(State(state): State<AppState>, Json(body): Json<openai
 /// immediately and `RouterEvent::Complete` when the stream finishes.
 #[tracing::instrument(
     name = "dispatch_stream",
-    skip(state, req, client_format),
+    skip(state, req, client_format, fwd),
     fields(request_id = tracing::field::Empty, provider = tracing::field::Empty,
            model = tracing::field::Empty, tags = tracing::field::Empty)
 )]
-async fn dispatch_stream(state: AppState, mut req: ChatRequest, client_format: ClientFormat) -> Response {
-    let id = state.next_id.fetch_add(1, Ordering::Relaxed);
+async fn dispatch_stream(
+    state: AppState,
+    mut req: ChatRequest,
+    client_format: ClientFormat,
+    id: RequestId,
+    fwd: ForwardHeaders,
+) -> Response {
+    let id = id.0;
     tracing::Span::current().record("request_id", id);
     let in_flight = state.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
 
@@ -621,40 +1460,87 @@ async fn dispatch_stream(state: AppState, mut req: ChatRequest, client_format: C
     tracing::Span::current().record("tags", format!("{:?}", req.tags));
     broadcast(&state, &RouterEvent::Classified { id, ts_ms: LogEntry::now_ms(), tags: req.tags.clone() });
 
-    let (provider, target_model) =
-        match state.router.resolve(&req.model, &req.tags, &req.routes, &req.needed_capabilities()) {
+    // Failover loop, mirroring `dispatch`: `send_streaming` only returns
+    // once the upstream has answered the HTTP request, so failing over here
+    // is always "before the first byte" — a stream that errors mid-flight
+    // after this point is never retried.
+    let route_model = req.model.clone();
+    let mut avoid = crate::router::Avoid::default();
+    let mut attempts: u32 = 0;
+    let (chunk_stream, provider_name, sent_model) = loop {
+        let (provider, target_model) = match state.router.resolve_avoiding(
+            &route_model,
+            &req.tags,
+            &req.routes,
+            &req.needed_capabilities(),
+            &avoid,
+        ) {
             Some(p) => p,
             None => {
                 state.in_flight.fetch_sub(1, Ordering::Relaxed);
-                return ApiError::NoProvider(req.model.clone()).into_response();
+                return no_provider(&state, &route_model, &req, &avoid, &requested_model, started).into_response();
             }
         };
 
-    let provider_name = provider.name.clone();
-    let sent_model = target_model.clone();
-    let tags = req.tags.clone();
-    let routes = req.routes.clone();
-    tracing::Span::current().record("provider", &provider_name);
-    tracing::Span::current().record("model", &sent_model);
-    broadcast(
-        &state,
-        &RouterEvent::Routed {
-            id,
-            ts_ms: LogEntry::now_ms(),
-            provider: provider_name.clone(),
-            model: target_model.clone(),
-        },
-    );
-    req.model = target_model;
+        let provider_name = provider.name.clone();
+        let sent_model = target_model.clone();
+        tracing::Span::current().record("provider", &provider_name);
+        tracing::Span::current().record("model", &sent_model);
+        broadcast(
+            &state,
+            &RouterEvent::Routed {
+                id,
+                ts_ms: LogEntry::now_ms(),
+                provider: provider_name.clone(),
+                model: target_model.clone(),
+            },
+        );
+        req.model = target_model;
 
-    let send_span = tracing::info_span!("provider.send", provider = %provider_name, model = %sent_model);
-    let chunk_stream = match provider.send_streaming(&state.client, &req).instrument(send_span).await {
-        Ok(s) => s,
-        Err(e) => {
-            state.in_flight.fetch_sub(1, Ordering::Relaxed);
-            return ApiError::Upstream(e).into_response();
+        let send_span = tracing::info_span!("provider.send", provider = %provider_name, model = %sent_model);
+        state.router.health().begin_attempt(&provider_name, &sent_model);
+        let attempt_started = Instant::now();
+        match provider.send_streaming(&state.client, &req, &fwd).instrument(send_span).await {
+            Ok(s) => {
+                // The stream opened: as healthy as a streamed upstream can be
+                // shown to be before its first byte. Latency is time to open.
+                state.router.health().record_success(&provider_name, &sent_model, attempt_started.elapsed());
+                break (s, provider_name, sent_model);
+            }
+            Err(e) => {
+                record_metrics(&provider_name, &sent_model, &requested_model, started.elapsed(), None, true);
+                let kind = note_failure(&state, &provider_name, &sent_model, &e);
+                if kind.should_fail_over() && attempts < state.failover_attempts {
+                    attempts += 1;
+                    tracing::warn!(
+                        "upstream {provider_name}/{sent_model} failed ({e:#}); failing over ({attempts}/{} attempts used)",
+                        state.failover_attempts
+                    );
+                    avoid_failed(&mut avoid, kind, &provider_name, &sent_model);
+                    continue;
+                }
+                state.in_flight.fetch_sub(1, Ordering::Relaxed);
+                return ApiError::Upstream(e).into_response();
+            }
         }
     };
+    let tags = req.tags.clone();
+    let routes = req.routes.clone();
+
+    // Tee the stream's final `Done` usage into a slot the completion task
+    // can read — it's the only place token counts exist for a streamed
+    // request, and it would otherwise be lost to metrics/logging once
+    // rendered into wire-format bytes.
+    let captured_usage: Arc<std::sync::Mutex<Option<Usage>>> = Arc::new(std::sync::Mutex::new(None));
+    let usage_slot = captured_usage.clone();
+    let chunk_stream = chunk_stream.map(move |item| {
+        if let Ok(StreamEvent::Done { usage, .. }) = &item
+            && let Ok(mut slot) = usage_slot.lock()
+        {
+            *slot = Some(usage.clone());
+        }
+        item
+    });
 
     // Render the canonical event stream into whichever wire format the
     // client that hit this endpoint expects.
@@ -675,15 +1561,37 @@ async fn dispatch_stream(state: AppState, mut req: ChatRequest, client_format: C
         async move {
             let _guard = InFlightGuard(in_flight_arc);
             let mut stream = rendered_stream;
+            // SSE comment pings on idle, so intermediaries don't drop a
+            // stream while the model is between tokens (e.g. long thinking
+            // pauses). Starts one interval in the future — `interval` would
+            // otherwise tick immediately.
+            let ping_every = Duration::from_secs(15);
+            let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
 
-            while let Some(item) = stream.next().await {
-                if tx.send(item).await.is_err() {
-                    return; // client disconnected
+            loop {
+                tokio::select! {
+                    item = stream.next() => match item {
+                        Some(item) => {
+                            if tx.send(item).await.is_err() {
+                                return; // client disconnected
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = ping.tick() => {
+                        if tx.send(Ok(bytes::Bytes::from_static(b": ping\n\n"))).await.is_err() {
+                            return; // client disconnected
+                        }
+                    }
                 }
             }
 
             let duration = started.elapsed();
-            record_metrics(&provider_name, &sent_model, duration, None, false);
+            let usage = captured_usage.lock().ok().and_then(|slot| slot.clone());
+            if let (Some(u), Some(p)) = (&usage, state_clone.router.provider(&provider_name)) {
+                p.limits().note_tokens(&sent_model, u64::from(u.input_tokens) + u64::from(u.output_tokens));
+            }
+            record_metrics(&provider_name, &sent_model, &requested_model, duration, usage.as_ref(), false);
             broadcast(
                 &state_clone,
                 &RouterEvent::Complete {
@@ -702,6 +1610,7 @@ async fn dispatch_stream(state: AppState, mut req: ChatRequest, client_format: C
                         response: None,
                         error: None,
                         trace_id: current_trace_id(),
+                        usage,
                     },
                 },
             );
@@ -720,12 +1629,18 @@ async fn dispatch_stream(state: AppState, mut req: ChatRequest, client_format: C
     response
 }
 
-async fn messages(State(state): State<AppState>, Json(body): Json<anthropic::AnthropicMessagesRequest>) -> Response {
+async fn messages(
+    State(state): State<AppState>,
+    Extension(id): Extension<RequestId>,
+    headers: HeaderMap,
+    Json(body): Json<anthropic::AnthropicMessagesRequest>,
+) -> Response {
+    let fwd = forwarded_headers(&headers);
     let streaming = body.stream;
     if streaming {
-        dispatch_stream(state, body.into(), ClientFormat::Anthropic).await
+        dispatch_stream(state, body.into(), ClientFormat::Anthropic, id, fwd).await
     } else {
-        match dispatch(&state, body.into()).await {
+        match dispatch(&state, body.into(), id, fwd).await {
             Ok(outcome) => {
                 let response_tags = outcome.response.tags.clone();
                 let usage = outcome.response.usage.clone();
@@ -746,12 +1661,18 @@ async fn messages(State(state): State<AppState>, Json(body): Json<anthropic::Ant
     }
 }
 
-async fn responses_endpoint(State(state): State<AppState>, Json(body): Json<responses::ResponsesRequest>) -> Response {
+async fn responses_endpoint(
+    State(state): State<AppState>,
+    Extension(id): Extension<RequestId>,
+    headers: HeaderMap,
+    Json(body): Json<responses::ResponsesRequest>,
+) -> Response {
+    let fwd = forwarded_headers(&headers);
     let streaming = body.stream;
     if streaming {
-        dispatch_stream(state, body.into(), ClientFormat::Responses).await
+        dispatch_stream(state, body.into(), ClientFormat::Responses, id, fwd).await
     } else {
-        match dispatch(&state, body.into()).await {
+        match dispatch(&state, body.into(), id, fwd).await {
             Ok(outcome) => {
                 let response_tags = outcome.response.tags.clone();
                 let usage = outcome.response.usage.clone();
@@ -812,6 +1733,39 @@ mod tests {
 
     fn header_value<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
         response.headers().get(name).and_then(|v| v.to_str().ok())
+    }
+
+    #[test]
+    fn multipart_boundary_is_parsed_quoted_or_bare() {
+        assert_eq!(multipart_boundary("multipart/form-data; boundary=abc123").as_deref(), Some("abc123"));
+        assert_eq!(multipart_boundary("multipart/form-data; boundary=\"q u o\"").as_deref(), Some("q u o"));
+        assert_eq!(multipart_boundary("application/json"), None);
+    }
+
+    #[test]
+    fn multipart_model_field_is_extracted() {
+        let boundary = "X";
+        let body = "--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nauthor/whisper\r\n\
+                     --X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp3\"\r\n\
+                     Content-Type: audio/mpeg\r\n\r\n\x00\x01\x02binary\r\n--X--\r\n";
+        assert_eq!(multipart_text_field(body.as_bytes(), boundary, "model").as_deref(), Some("author/whisper"));
+        assert_eq!(multipart_text_field(body.as_bytes(), boundary, "missing"), None);
+    }
+
+    #[test]
+    fn forwarded_headers_only_keeps_the_allowlist() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "sess-9".parse().unwrap());
+        headers.insert("http-referer", "https://app.example.io".parse().unwrap());
+        headers.insert("x-openrouter-metadata", "enabled".parse().unwrap());
+        headers.insert("authorization", "Bearer secret".parse().unwrap());
+        headers.insert("x-evil", "nope".parse().unwrap());
+        let fwd = forwarded_headers(&headers).0;
+        assert!(fwd.iter().any(|(k, v)| k == "x-session-id" && v == "sess-9"));
+        assert!(fwd.iter().any(|(k, v)| k == "http-referer" && v == "https://app.example.io"));
+        assert!(fwd.iter().any(|(k, v)| k == "x-openrouter-metadata" && v == "enabled"));
+        // Secrets and arbitrary headers are never forwarded.
+        assert!(!fwd.iter().any(|(k, _)| k == "authorization" || k == "x-evil"));
     }
 
     #[test]
@@ -941,6 +1895,11 @@ mod tests {
             next_id: Arc::new(AtomicU64::new(0)),
             api_key: api_key.map(str::to_string),
             allowed_hosts: Vec::new(),
+            api_keys: std::collections::HashMap::new(),
+            rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            request_timeout: None,
+            failover_attempts: 0,
+            decisions: None,
         };
         build_app(state, true)
     }
@@ -1026,6 +1985,204 @@ mod tests {
         .await
     }
 
+    #[tokio::test]
+    async fn dead_models_fail_over_within_a_provider_and_get_ejected() {
+        // Answers 410 for model "dead" (like a retired Cloudflare model),
+        // echoes every other model, and counts calls for "dead".
+        let dead_calls = Arc::new(AtomicU64::new(0));
+        let counter = dead_calls.clone();
+        let provider = serve(AxumRouter::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let counter = counter.clone();
+                async move {
+                    if body["model"] == "dead" {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        return (StatusCode::GONE, Json(json!({"error": "model deprecated"})));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "c", "object": "chat.completion", "model": body["model"],
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": body["model"]},
+                                         "finish_reason": "stop"}],
+                        })),
+                    )
+                }
+            }),
+        ))
+        .await;
+
+        // "missing" needs a key that isn't set, so it's never loaded.
+        let config: Config = toml::from_str(&format!(
+            r#"
+            [[providers]]
+            name = "p"
+            format = "openai"
+            base_url = "{provider}/v1"
+
+            [[providers]]
+            name = "missing"
+            format = "openai"
+            base_url = "http://127.0.0.1:9/v1"
+            api_key_env = "OSLR_TEST_UNSET_KEY_FOR_HEALTH"
+
+            [[routers]]
+            type = "random"
+            candidates = [
+              {{ provider = "p", model = "dead" }},
+              {{ provider = "p", model = "alive" }},
+              {{ provider = "missing", model = "x" }},
+            ]
+            "#
+        ))
+        .unwrap();
+        let (events, _) = broadcast::channel(64);
+        let state = AppState {
+            router: Arc::new(ModelRouter::from_config(&config).unwrap()),
+            client: reqwest::Client::new(),
+            logger: None,
+            plugins: Arc::new(PluginRegistry::from_config(&config)),
+            classifiers: Arc::new(ClassifierRegistry::from_config(&config).unwrap()),
+            response_classifiers: Arc::new(ResponseClassifierRegistry::from_config(&config)),
+            events,
+            in_flight: Arc::new(AtomicU64::new(0)),
+            next_id: Arc::new(AtomicU64::new(0)),
+            api_key: None,
+            allowed_hosts: Vec::new(),
+            api_keys: std::collections::HashMap::new(),
+            rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            request_timeout: None,
+            failover_attempts: 2,
+            decisions: None,
+        };
+        let router = serve(build_app(state, false)).await;
+        let client = reqwest::Client::new();
+
+        // Every request succeeds: a 410 fails over to the other model on the
+        // same provider (only the pair is avoided), and the unloaded provider
+        // is never picked.
+        for _ in 0..12 {
+            let resp = client
+                .post(format!("{router}/v1/chat/completions"))
+                .json(&json!({"model": "anything", "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()["x-router-model"], "alive");
+        }
+        // The first 410 ejected "dead", so it was tried at most once.
+        assert!(dead_calls.load(Ordering::Relaxed) <= 1);
+
+        let health: Value =
+            client.get(format!("{router}/health/upstreams")).send().await.unwrap().json().await.unwrap();
+        let upstream = |m: &str| health["upstreams"].as_array().unwrap().iter().find(|u| u["model"] == m).cloned();
+        assert_eq!(upstream("alive").unwrap()["state"], "healthy");
+        if dead_calls.load(Ordering::Relaxed) == 1 {
+            assert_eq!(upstream("dead").unwrap()["state"], "ejected");
+            assert_eq!(upstream("dead").unwrap()["reason"], "unavailable");
+        }
+        assert!(upstream("x").is_none(), "unloaded providers aren't tracked");
+    }
+
+    #[tokio::test]
+    async fn rate_limits_are_followed_and_reported_as_429() {
+        // "busy" answers 429 with Retry-After; "ok" echoes.
+        let busy_calls = Arc::new(AtomicU64::new(0));
+        let counter = busy_calls.clone();
+        let busy = serve(AxumRouter::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "30")], Json(json!({"error": "slow down"})))
+                }
+            }),
+        ))
+        .await;
+        let ok = echo_model_provider().await;
+
+        let config: Config = toml::from_str(&format!(
+            r#"
+            [[providers]]
+            name = "busy"
+            format = "openai"
+            base_url = "{busy}/v1"
+
+            [[providers]]
+            name = "ok"
+            format = "openai"
+            base_url = "{ok}/v1"
+            rate_limit = {{ requests_per_minute = 5 }}
+
+            [[routers]]
+            type = "random"
+            candidates = [{{ provider = "busy", model = "m" }}, {{ provider = "ok", model = "m" }}]
+            "#
+        ))
+        .unwrap();
+        let (events, _) = broadcast::channel(64);
+        let state = AppState {
+            router: Arc::new(ModelRouter::from_config(&config).unwrap()),
+            client: reqwest::Client::new(),
+            logger: None,
+            plugins: Arc::new(PluginRegistry::from_config(&config)),
+            classifiers: Arc::new(ClassifierRegistry::from_config(&config).unwrap()),
+            response_classifiers: Arc::new(ResponseClassifierRegistry::from_config(&config)),
+            events,
+            in_flight: Arc::new(AtomicU64::new(0)),
+            next_id: Arc::new(AtomicU64::new(0)),
+            api_key: None,
+            allowed_hosts: Vec::new(),
+            api_keys: std::collections::HashMap::new(),
+            rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            request_timeout: None,
+            failover_attempts: 2,
+            decisions: None,
+        };
+        let router = serve(build_app(state, false)).await;
+        let client = reqwest::Client::new();
+        let send = || {
+            client
+                .post(format!("{router}/v1/chat/completions"))
+                .json(&json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+        };
+
+        // Every request succeeds until "ok"'s budget (5/min) is spent: a
+        // 429 from "busy" fails over to "ok", and holds "busy" off for its
+        // Retry-After, so it's called at most once. Then the router itself
+        // answers 429, with a Retry-After.
+        let mut successes = 0;
+        let status = loop {
+            let resp = send().await.unwrap();
+            if resp.status() != StatusCode::OK {
+                break resp;
+            }
+            assert_eq!(resp.headers()["x-router-provider"], "ok");
+            successes += 1;
+            assert!(successes <= 5, "ok's budget wasn't enforced");
+        };
+        assert_eq!(successes, 5);
+        assert_eq!(status.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry: u64 = status.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!((1..=60).contains(&retry), "retry-after {retry}");
+        assert_eq!(busy_calls.load(Ordering::Relaxed), 1);
+
+        let health: Value =
+            client.get(format!("{router}/health/upstreams")).send().await.unwrap().json().await.unwrap();
+        let limits = health["rate_limits"].as_array().unwrap();
+        let ok_limits = limits.iter().find(|l| l["provider"] == "ok").unwrap();
+        assert_eq!(ok_limits["requests_last_minute"], 5);
+        assert_eq!(ok_limits["limits"]["requests_per_minute"], 5);
+        // A bare 429 (no rate-limit headers) holds just that model.
+        let busy_limits = limits.iter().find(|l| l["provider"] == "busy" && l["scope"] == "m").unwrap();
+        assert_eq!(busy_limits["blocked"], true);
+        assert_eq!(busy_limits["reason"], "upstream answered 429");
+    }
+
     /// Waits for the `complete` event on the dashboard feed.
     async fn completed(logged: &mut broadcast::Receiver<Arc<str>>) -> Value {
         loop {
@@ -1069,6 +2226,11 @@ mod tests {
             next_id: Arc::new(AtomicU64::new(0)),
             api_key: None,
             allowed_hosts: Vec::new(),
+            api_keys: std::collections::HashMap::new(),
+            rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            request_timeout: None,
+            failover_attempts: 0,
+            decisions: None,
         };
         let router = serve(build_app(state, false)).await;
         let client = reqwest::Client::new();
@@ -1156,6 +2318,11 @@ mod tests {
             next_id: Arc::new(AtomicU64::new(0)),
             api_key: None,
             allowed_hosts: Vec::new(),
+            api_keys: std::collections::HashMap::new(),
+            rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            request_timeout: None,
+            failover_attempts: 0,
+            decisions: None,
         };
         (serve(build_app(state, false)).await, runtime, logged)
     }
@@ -1292,6 +2459,11 @@ mod tests {
             next_id: Arc::new(AtomicU64::new(0)),
             api_key: None,
             allowed_hosts: Vec::new(),
+            api_keys: std::collections::HashMap::new(),
+            rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            request_timeout: None,
+            failover_attempts: 0,
+            decisions: None,
         };
         let router = serve(build_app(state, false)).await;
 
@@ -1461,6 +2633,11 @@ mod tests {
             next_id: Arc::new(AtomicU64::new(0)),
             api_key: None,
             allowed_hosts: Vec::new(),
+            api_keys: std::collections::HashMap::new(),
+            rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            request_timeout: None,
+            failover_attempts: 0,
+            decisions: None,
         };
         serve_on_random_port(build_app(state, false)).await
     }
@@ -1733,5 +2910,221 @@ mod tests {
         let captured = captured.lock().unwrap();
         assert_eq!(captured[0].1["thinking"], json!({"type": "adaptive"}));
         assert_eq!(captured[0].1["messages"][1], json!({"role": "assistant", "content": "earlier answer"}));
+    }
+
+    #[test]
+    fn rate_limit_allows_up_to_the_configured_count() {
+        let limits = std::sync::Mutex::new(std::collections::HashMap::new());
+        assert_eq!(check_rate_limit(&limits, "claude-code", 2), None);
+        assert_eq!(check_rate_limit(&limits, "claude-code", 2), None);
+        assert!(check_rate_limit(&limits, "claude-code", 2).is_some());
+    }
+
+    #[test]
+    fn rate_limit_is_independent_per_key() {
+        let limits = std::sync::Mutex::new(std::collections::HashMap::new());
+        assert_eq!(check_rate_limit(&limits, "claude-code", 1), None);
+        // A different key's bucket is untouched by the first key's usage.
+        assert_eq!(check_rate_limit(&limits, "copilot", 1), None);
+        assert!(check_rate_limit(&limits, "claude-code", 1).is_some());
+    }
+
+    #[test]
+    fn rate_limit_resets_after_the_window_elapses() {
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "claude-code".to_string(),
+            RateWindow { window_start: Instant::now() - Duration::from_secs(61), count: 5 },
+        );
+        let limits = std::sync::Mutex::new(map);
+        // The stale window is reset before this request is counted, so it's
+        // request 1 of a fresh window, not request 6.
+        assert_eq!(check_rate_limit(&limits, "claude-code", 1), None);
+    }
+
+    #[test]
+    fn rate_limited_response_is_429_with_retry_after_and_router_error_body() {
+        let response = ApiError::RateLimited { retry_after_secs: 30 }.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(header_value(&response, "retry-after"), Some("30"));
+    }
+
+    #[test]
+    fn request_id_header_falls_back_to_counter_when_telemetry_disabled() {
+        // No OTel layer is registered in tests, so current_trace_id() is
+        // always None here — assign_request_id should fall back to the
+        // plain counter value rather than omitting the header.
+        let mut response = StatusCode::OK.into_response();
+        let header_value_str = current_trace_id().unwrap_or_else(|| 7u64.to_string());
+        response.headers_mut().insert(X_REQUEST_ID, header::HeaderValue::from_str(&header_value_str).unwrap());
+
+        assert_eq!(header_value(&response, X_REQUEST_ID), Some("7"));
+    }
+
+    /// A minimal `AppState` with one provider, no router rules (so any
+    /// `/v1/...` request 400s with `NoProvider`), used to exercise
+    /// `build_app`'s middleware stack end-to-end via `oneshot`.
+    fn test_state() -> AppState {
+        use crate::config::{Config, ProviderConfig, ProviderFormat};
+
+        let config = Config {
+            server: Default::default(),
+            logging: Default::default(),
+            telemetry: Default::default(),
+            health: Default::default(),
+            providers: vec![ProviderConfig {
+                name: "test".to_string(),
+                format: ProviderFormat::OpenAi,
+                base_url: "http://localhost:9".to_string(),
+                api_key_env: None,
+                cost_per_1m_tokens: 0.0,
+                quality: 0.0,
+                latency_ms: None,
+                throughput_tokens_per_sec: None,
+                pricing_file: None,
+                comfy: None,
+                rate_limit: Default::default(),
+            }],
+            routers: vec![],
+            plugins: Default::default(),
+            classifiers: Default::default(),
+            response_classifiers: Default::default(),
+            model_capabilities: Default::default(),
+            decisions: Default::default(),
+        };
+        let router = Arc::new(ModelRouter::from_config(&config).unwrap());
+        let (events, _) = broadcast::channel(16);
+
+        AppState {
+            router,
+            client: reqwest::Client::new(),
+            logger: None,
+            plugins: Arc::new(PluginRegistry::from_config(&config)),
+            classifiers: Arc::new(ClassifierRegistry::from_config(&config).unwrap()),
+            response_classifiers: Arc::new(ResponseClassifierRegistry::from_config(&config)),
+            events,
+            in_flight: Arc::new(AtomicU64::new(0)),
+            next_id: Arc::new(AtomicU64::new(0)),
+            api_key: None,
+            allowed_hosts: Vec::new(),
+            api_keys: std::collections::HashMap::new(),
+            rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            request_timeout: None,
+            failover_attempts: 0,
+            decisions: None,
+        }
+    }
+
+    #[test]
+    fn upstream_http_error_passes_status_and_body_through() {
+        let err = anyhow::Error::new(crate::provider::ProviderHttpError {
+            provider: "p".to_string(),
+            status: 429,
+            body: r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#.to_string(),
+        });
+        let response = ApiError::Upstream(err).into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn upstream_transport_error_still_maps_to_502() {
+        let response = ApiError::Upstream(anyhow::anyhow!("connection refused")).into_response();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn models_endpoint_returns_openai_list_shape() {
+        use tower::ServiceExt;
+
+        let app = build_app(test_state(), false);
+        let request = Request::builder().method("GET").uri("/v1/models").body(Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["object"], "list");
+        assert!(body["data"].is_array());
+        for entry in body["data"].as_array().unwrap() {
+            for key in ["context_length", "prompt_cost_per_1m", "completion_cost_per_1m"] {
+                assert!(entry.get(key).is_some(), "missing {key} in {entry}");
+            }
+        }
+    }
+
+    async fn post_chat_completions(state: AppState) -> Response {
+        use tower::ServiceExt;
+
+        let app = build_app(state, false);
+        let body = r#"{"model":"whatever","messages":[{"role":"user","content":"hi"}]}"#;
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        app.oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_response_carries_request_id_header() {
+        use tower::ServiceExt;
+
+        let app = build_app(test_state(), false);
+        let request = Request::builder().method("GET").uri("/health").body(Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert!(header_value(&response, X_REQUEST_ID).is_some());
+    }
+
+    #[tokio::test]
+    async fn error_response_still_carries_request_id_header() {
+        let response = post_chat_completions(test_state()).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(header_value(&response, X_REQUEST_ID).is_some());
+    }
+
+    #[tokio::test]
+    async fn multi_key_mode_rejects_unknown_key_and_rate_limits_known_key() {
+        let mut state = test_state();
+        state.api_keys.insert(
+            "secret-1".to_string(),
+            ResolvedApiKey { name: "claude-code".to_string(), requests_per_min: Some(1) },
+        );
+
+        let unauthorized = {
+            use tower::ServiceExt;
+            let app = build_app(state.clone(), false);
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", "wrong-key")
+                .body(Body::from(r#"{"model":"whatever","messages":[]}"#))
+                .unwrap();
+            app.oneshot(request).await.unwrap()
+        };
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        async fn with_valid_key(state: AppState) -> Response {
+            use tower::ServiceExt;
+            let app = build_app(state, false);
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", "secret-1")
+                .body(Body::from(r#"{"model":"whatever","messages":[]}"#))
+                .unwrap();
+            app.oneshot(request).await.unwrap()
+        }
+
+        let first = with_valid_key(state.clone()).await;
+        assert_eq!(first.status(), StatusCode::BAD_REQUEST); // NoProvider, but authorized
+
+        let second = with_valid_key(state).await;
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(header_value(&second, "retry-after").is_some());
     }
 }

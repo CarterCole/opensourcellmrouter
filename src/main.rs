@@ -2,9 +2,11 @@ mod canonical;
 mod classifiers;
 mod config;
 mod formats;
+mod health;
 mod logging;
 mod plugins;
 mod provider;
+mod ratelimit;
 mod router;
 mod server;
 mod tui;
@@ -35,15 +37,45 @@ async fn main() -> anyhow::Result<()> {
             let url = args.next().unwrap_or_else(|| "http://localhost:8090".to_string());
             return tui::run(&url, viewer_client()?).await;
         }
+        Some("--version" | "-V") => {
+            println!("opensourcellmrouter {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "opensourcellmrouter {} — {}\n\n\
+                 usage:\n  \
+                 opensourcellmrouter [config.toml]   run the router (default ./config.toml)\n  \
+                 opensourcellmrouter watch [url]     follow a running router's requests\n  \
+                 opensourcellmrouter tui [url]       the same, as a terminal UI\n  \
+                 opensourcellmrouter --version\n\n\
+                 KEY=value lines in an `env` file next to the config are loaded into the\n\
+                 environment (variables already set win). Docs: {}",
+                env!("CARGO_PKG_VERSION"),
+                env!("CARGO_PKG_DESCRIPTION"),
+                env!("CARGO_PKG_HOMEPAGE"),
+            );
+            return Ok(());
+        }
         _ => args.next().unwrap_or_else(|| "config.toml".to_string()),
     };
+
+    load_env_file(&PathBuf::from(&config_path).with_file_name("env"))?;
 
     let config = config::Config::load(&PathBuf::from(&config_path))
         .with_context(|| format!("loading config from {config_path}"))?;
 
     let otel_state = init_telemetry(&config.telemetry)?;
 
+    for warning in config.validate().context("validating config")? {
+        tracing::warn!("{warning}");
+    }
+
     let addr = format!("{}:{}", config.server.host, config.server.port);
+    // The client-level read_timeout is a generous between-chunks inactivity
+    // deadline (not an overall one), so it doesn't cut off long-lived
+    // streaming responses. Non-streaming calls get an additional, tighter
+    // deadline from `[server] request_timeout_secs` in `server::dispatch`.
     let client = reqwest::Client::builder()
         .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
         .read_timeout(UPSTREAM_READ_TIMEOUT)
@@ -53,6 +85,9 @@ async fn main() -> anyhow::Result<()> {
     let mut model_router = router::ModelRouter::from_config(&config)?;
     model_router.discover_models(&client).await;
     let model_router = Arc::new(model_router);
+    health::register_gauges(model_router.health().clone());
+    ratelimit::register_gauges(model_router.clone());
+    spawn_probes(model_router.clone(), client.clone());
 
     let logger = if config.logging.enabled {
         Some(Arc::new(
@@ -73,11 +108,48 @@ async fn main() -> anyhow::Result<()> {
         .transpose()?;
     config.server.check_exposure(api_key.is_some())?;
 
+    let api_keys: std::collections::HashMap<String, server::ResolvedApiKey> = config
+        .server
+        .api_keys
+        .iter()
+        .map(|k| {
+            let value = std::env::var(&k.env).with_context(|| {
+                format!("[[server.api_keys]] name = \"{}\" env = \"{}\" but that variable is not set", k.name, k.env)
+            })?;
+            Ok((value, server::ResolvedApiKey { name: k.name.clone(), requests_per_min: k.requests_per_min }))
+        })
+        .collect::<anyhow::Result<_>>()?;
+
+    // Multi-key mode (api_keys non-empty) replaces legacy single-key mode
+    // entirely, rather than composing with it, so "which key authenticated
+    // this request" stays unambiguous for rate-limiting/logging.
+    if !api_keys.is_empty() && api_key.is_some() {
+        tracing::warn!(
+            "both [server] api_key_env and [[server.api_keys]] are set; api_key_env is ignored while api_keys is non-empty"
+        );
+    }
+    let api_key = if api_keys.is_empty() { api_key } else { None };
+
     let plugin_registry = Arc::new(plugins::PluginRegistry::from_config(&config));
     let classifier_registry = Arc::new(classifiers::ClassifierRegistry::from_config(&config)?);
     let response_classifier_registry = Arc::new(classifiers::ResponseClassifierRegistry::from_config(&config));
 
     let (events, _) = tokio::sync::broadcast::channel(256);
+
+    let decisions = if config.decisions.enabled {
+        let key = std::env::var(&config.decisions.api_key_env).with_context(|| {
+            format!(
+                "[decisions] enabled = true with api_key_env = \"{}\", but that variable is not set",
+                config.decisions.api_key_env
+            )
+        })?;
+        Some(server::DecisionsProxy {
+            base_url: config.decisions.base_url.trim_end_matches('/').to_string(),
+            api_key: key,
+        })
+    } else {
+        None
+    };
 
     let app = server::build_app(
         server::AppState {
@@ -92,6 +164,14 @@ async fn main() -> anyhow::Result<()> {
             next_id: Arc::new(AtomicU64::new(0)),
             api_key,
             allowed_hosts: config.server.allowed_hosts.clone(),
+            api_keys,
+            rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            request_timeout: match config.server.request_timeout_secs {
+                0 => None,
+                secs => Some(std::time::Duration::from_secs(secs)),
+            },
+            failover_attempts: config.server.failover_attempts,
+            decisions,
         },
         config.server.dashboard,
     );
@@ -134,12 +214,99 @@ fn viewer_client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder().default_headers(headers).build().context("building the HTTP client")
 }
 
+/// Probes every provider every `[health] probe_interval_secs` (see
+/// [`provider::Provider::probe`] — no tokens spent), feeding the results to
+/// the health registry and the `router.upstream.probes` counter. Does nothing
+/// with an interval of 0.
+fn spawn_probes(router: Arc<router::ModelRouter>, client: reqwest::Client) {
+    let config = router.health().config().clone();
+    if config.probe_interval_secs == 0 {
+        return;
+    }
+    let interval = std::time::Duration::from_secs(config.probe_interval_secs);
+    let timeout = std::time::Duration::from_secs(config.probe_timeout_secs.max(1));
+    tokio::spawn(async move {
+        let probes = opentelemetry::global::meter("opensourcellmrouter").u64_counter("router.upstream.probes").build();
+        let mut ticker = tokio::time::interval(interval);
+        loop {
+            ticker.tick().await;
+            let checks = router.providers().map(|p| async {
+                let result = p.probe(&client, timeout).await;
+                (p.name.clone(), result)
+            });
+            for (name, result) in futures_util::future::join_all(checks).await {
+                let outcome = if result.is_ok() { "ok" } else { "fail" };
+                probes.add(
+                    1,
+                    &[
+                        opentelemetry::KeyValue::new("provider", name.clone()),
+                        opentelemetry::KeyValue::new("result", outcome),
+                    ],
+                );
+                router.health().record_probe(&name, result);
+            }
+        }
+    });
+}
+
+/// Loads `KEY=value` lines from `path` (an `env` file beside the config) into
+/// the environment, leaving variables that are already set alone. A missing
+/// file is fine. This is how API keys reach a router started by launchd
+/// (`brew services`), which can't source a file; systemd's `EnvironmentFile=`
+/// reads the same format. Blank lines and `#` comments are skipped, and a
+/// value may be wrapped in single or double quotes.
+fn load_env_file(path: &std::path::Path) -> anyhow::Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    for (key, value) in parse_env(&text) {
+        if std::env::var_os(&key).is_none() {
+            // SAFETY: called at the top of `main`, before the router spawns
+            // any task or thread that reads the environment.
+            unsafe { std::env::set_var(&key, value) };
+        }
+    }
+    Ok(())
+}
+
+fn parse_env(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let l = l.strip_prefix("export ").unwrap_or(l);
+            let (k, v) = l.split_once('=')?;
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .unwrap_or(v);
+            Some((k.trim().to_string(), v.to_string()))
+        })
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
 /// Handles to the OTel providers, kept alive for the lifetime of `main` so
 /// their batch exporters can flush on shutdown.
 struct OtelState {
     tracer_provider: opentelemetry_sdk::trace::SdkTracerProvider,
     meter_provider: opentelemetry_sdk::metrics::SdkMeterProvider,
     logger_provider: opentelemetry_sdk::logs::SdkLoggerProvider,
+}
+
+/// The OTLP/HTTP URL for one signal (`traces`, `metrics` or `logs`) under the
+/// configured base endpoint. opentelemetry-otlp uses an endpoint passed to
+/// `with_endpoint` exactly as given — it only appends `/v1/<signal>` to the
+/// `OTEL_EXPORTER_OTLP_ENDPOINT` env var — so without this every signal
+/// would be POSTed to the collector's root and dropped.
+fn otlp_signal_url(base: &str, signal: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let suffix = format!("/v1/{signal}");
+    if base.ends_with(&suffix) { base.to_string() } else { format!("{base}{suffix}") }
 }
 
 /// Initializes the global `tracing` subscriber. When `telemetry.enabled` is
@@ -159,7 +326,7 @@ fn init_telemetry(telemetry: &config::TelemetryConfig) -> anyhow::Result<Option<
 
     let span_exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
-        .with_endpoint(&telemetry.otlp_endpoint)
+        .with_endpoint(otlp_signal_url(&telemetry.otlp_endpoint, "traces"))
         .build()
         .context("building OTLP span exporter")?;
     let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
@@ -171,7 +338,7 @@ fn init_telemetry(telemetry: &config::TelemetryConfig) -> anyhow::Result<Option<
 
     let metric_exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_http()
-        .with_endpoint(&telemetry.otlp_endpoint)
+        .with_endpoint(otlp_signal_url(&telemetry.otlp_endpoint, "metrics"))
         .build()
         .context("building OTLP metric exporter")?;
     let meter_provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
@@ -182,7 +349,7 @@ fn init_telemetry(telemetry: &config::TelemetryConfig) -> anyhow::Result<Option<
 
     let log_exporter = opentelemetry_otlp::LogExporter::builder()
         .with_http()
-        .with_endpoint(&telemetry.otlp_endpoint)
+        .with_endpoint(otlp_signal_url(&telemetry.otlp_endpoint, "logs"))
         .build()
         .context("building OTLP log exporter")?;
     let logger_provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
@@ -199,4 +366,23 @@ fn init_telemetry(telemetry: &config::TelemetryConfig) -> anyhow::Result<Option<
         .init();
 
     Ok(Some(OtelState { tracer_provider, meter_provider, logger_provider }))
+}
+
+#[cfg(test)]
+mod otlp_tests {
+    #[test]
+    fn parses_env_files() {
+        let parsed = super::parse_env("# keys\nA=1\nexport B = \"two words\"\nC='x=y'\n\nbad line\n=nokey\n");
+        assert_eq!(
+            parsed,
+            vec![("A".into(), "1".into()), ("B".into(), "two words".into()), ("C".into(), "x=y".into())]
+        );
+    }
+
+    #[test]
+    fn otlp_signal_url_appends_the_signal_path() {
+        assert_eq!(super::otlp_signal_url("http://localhost:4318", "metrics"), "http://localhost:4318/v1/metrics");
+        assert_eq!(super::otlp_signal_url("http://c:4318/", "traces"), "http://c:4318/v1/traces");
+        assert_eq!(super::otlp_signal_url("http://c:4318/v1/logs", "logs"), "http://c:4318/v1/logs");
+    }
 }

@@ -1,0 +1,13 @@
+# API keys for opensourcellmrouter, as KEY=value lines. The service reads this
+# file (EnvironmentFile=); keep it mode 0600. A provider whose key isn't set is
+# skipped at startup. After editing: sudo systemctl restart opensourcellmrouter
+#
+# ANTHROPIC_API_KEY=
+# OPENAI_API_KEY=
+# OPENROUTER_API_KEY=
+# GEMINI_API_KEY=
+# CLOUDFLARE_API_TOKEN=
+# XAI_API_KEY=
+#
+# Clients must present this key once it's set (see [server] api_key_env):
+# ROUTER_API_KEY=

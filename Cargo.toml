@@ -10,7 +10,38 @@ documentation = "https://github.com/CarterCole/opensourcellmrouter/tree/master/d
 readme = "README.md"
 keywords = ["llm", "ai", "proxy", "router", "ollama"]
 categories = ["command-line-utilities", "network-programming", "web-programming::http-server"]
-exclude = [".env", "logs/", "config.toml", "CLAUDE.md"]
+exclude = [".env", "logs/", "config.toml", "CLAUDE.md", "dist/"]
+
+# `cargo deb --no-build` packages the release binary (see
+# .github/workflows/release.yml). The unit runs it as a dynamic user with
+# config in /etc/opensourcellmrouter and state in /var/lib/opensourcellmrouter;
+# it's enabled and started on install, listening on 127.0.0.1:8090.
+[package.metadata.deb]
+name = "opensourcellmrouter"
+maintainer = "Carter Cole <carter@cartercole.com>"
+copyright = "2026 Carter Cole"
+section = "net"
+priority = "optional"
+extended-description = """\
+A fast, local-first LLM router. It serves OpenAI- and Anthropic-compatible APIs \
+on one endpoint and routes each request through classifiers and rules (prefix, \
+tag, price, latency, random, fallback, a learned model picker) to your \
+providers: Ollama, llama.cpp, OpenAI, Anthropic, Gemini, OpenRouter and more. \
+It tracks upstream health and rate limits, fails over, and has a live \
+dashboard. Configure /etc/opensourcellmrouter/config.toml, put API keys in \
+/etc/opensourcellmrouter/env, then: sudo systemctl restart opensourcellmrouter"""
+assets = [
+    ["target/release/opensourcellmrouter", "usr/bin/", "755"],
+    ["config.example.toml", "etc/opensourcellmrouter/config.toml", "644"],
+    ["packaging/debian/env", "etc/opensourcellmrouter/env", "600"],
+    ["anthropic-prices.json", "usr/share/opensourcellmrouter/", "644"],
+    ["openai-prices.json", "usr/share/opensourcellmrouter/", "644"],
+    ["gemini-prices.json", "usr/share/opensourcellmrouter/", "644"],
+    ["README.md", "usr/share/doc/opensourcellmrouter/README.md", "644"],
+    ["config.example.toml", "usr/share/doc/opensourcellmrouter/config.example.toml", "644"],
+]
+conf-files = ["/etc/opensourcellmrouter/config.toml", "/etc/opensourcellmrouter/env"]
+systemd-units = { unit-scripts = "packaging/systemd", enable = true, start = true, restart-after-upgrade = true }
 
 [features]
 # Run the `cev` classifier's model in-process (`model = "..."` under
@@ -44,11 +75,12 @@ toml = "1.1.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 bytes = "1.11.1"
+base64 = "0.22.1"
 rand = "0.8"
 opentelemetry = "0.32"
 opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "metrics", "logs"] }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = [
-    "http-proto", "reqwest-client", "trace", "metrics", "logs",
+    "http-proto", "reqwest-blocking-client", "trace", "metrics", "logs",
 ] }
 tracing-opentelemetry = "0.33"
 opentelemetry-appender-tracing = "0.32"
@@ -61,3 +93,4 @@ cev-model = { version = "0.2.1", optional = true, features = ["metal", "accelera
 # Tests run the `cev` classifier against cev's mock backend, in-process.
 cev-rs = { version = "0.2.1", features = ["local"] }
 cev-runtime = "0.2.1"
+tower = { version = "0.5", features = ["util"] }
