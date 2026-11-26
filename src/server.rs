@@ -24,14 +24,17 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::Instrument;
 
+use crate::auth::Auth;
 use crate::canonical::{ChatRequest, ChatResponse, RouteChoice, StreamEvent, Usage};
 use crate::classifiers::{ClassifierRegistry, ResponseClassifierRegistry};
+use crate::config::KeyLimits;
 use crate::config::ProviderFormat;
 use crate::formats::{anthropic, google, openai, responses};
 use crate::logging::{LogEntry, RequestLogger, RouterEvent};
 use crate::plugins::{Flow, Plugin, PluginContext, PluginRegistry, Stage};
 use crate::provider::{ForwardHeaders, Provider, ProxyResponse};
 use crate::router::ModelRouter;
+use crate::spend::KeySpend;
 use reqwest::Method;
 
 /// Embedded dashboard page, served at `/dashboard` when enabled.
@@ -53,18 +56,15 @@ pub struct AppState {
     pub in_flight: Arc<AtomicU64>,
     /// Monotonically increasing request id, used to correlate Start/Complete.
     pub next_id: Arc<AtomicU64>,
-    /// Legacy single shared-secret mode (`[server] api_key_env`). `None`
-    /// when multi-key mode (`api_keys` below) is active, or the server is
-    /// unauthenticated — see [`authorize`].
-    pub api_key: Option<String>,
+    /// The keys and tokens that reach any route other than `/health` — see
+    /// [`authorize`]. With none configured the server is unauthenticated.
+    pub auth: Arc<Auth>,
+    /// What each key has spent, for `budget_usd` — see [`KeySpend`].
+    pub spend: Arc<KeySpend>,
     /// Host names an unauthenticated server answers to besides `localhost`
     /// and IP addresses (`[server] allowed_hosts`) — see [`host_allowed`].
     pub allowed_hosts: Vec<String>,
-    /// Multi-key mode (`[[server.api_keys]]`): presented secret value ->
-    /// resolved key info. Empty when multi-key mode is inactive.
-    pub api_keys: std::collections::HashMap<String, ResolvedApiKey>,
-    /// Fixed-window rate-limit counters for multi-key mode, keyed by
-    /// [`ResolvedApiKey::name`].
+    /// Per-key `requests_per_min` counters, keyed by key name.
     pub rate_limits: Arc<std::sync::Mutex<std::collections::HashMap<String, RateWindow>>>,
     /// Deadline for non-streaming upstream calls (`[server]
     /// request_timeout_secs`). `None` disables it. Streaming calls are
@@ -85,13 +85,6 @@ pub struct AppState {
 pub struct DecisionsProxy {
     pub base_url: String,
     pub api_key: String,
-}
-
-/// One configured API key, resolved from its env var at startup.
-#[derive(Clone)]
-pub struct ResolvedApiKey {
-    pub name: String,
-    pub requests_per_min: Option<u32>,
 }
 
 /// Fixed-window request counter for one API key.
@@ -156,45 +149,67 @@ fn presented_key(headers: &HeaderMap, query: &str) -> Option<String> {
     query.split('&').filter_map(|pair| pair.split_once('=')).find(|(k, _)| *k == "api_key").map(|(_, v)| v.to_string())
 }
 
-/// Rejects any request that doesn't present a configured key. In legacy
-/// single-key mode (`[server] api_key_env`) the presented key is compared in
-/// constant time; in multi-key mode (`[[server.api_keys]]`) the presented key
-/// is looked up and that key's `requests_per_min` enforced. With neither
-/// configured, rejects any request whose `Host` isn't this machine (see
-/// [`host_allowed`]), so a web page can't reach the router through DNS
+/// Who made a request, as [`authorize`] established it.
+#[derive(Clone, Default)]
+struct Caller {
+    /// The name of the API key it presented, or the subject DID of its kith
+    /// token. `None` on an unauthenticated server. Recorded as the request
+    /// log's `client`.
+    name: Option<String>,
+    /// That key's limits, when it has any — see [`KeyLimits`].
+    limits: Option<Arc<KeyLimits>>,
+}
+
+/// The only paths a key with limits reaches: the chat endpoints, which
+/// enforce them, and the model list. The passthrough endpoints (embeddings,
+/// images, audio) would bypass the limits, and the dashboard shows every
+/// client's requests.
+const LIMITED_KEY_PATHS: [&str; 4] = ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/models"];
+
+/// Rejects any request that doesn't present a key or token `state.auth`
+/// accepts, when it has any; otherwise passes the request on with its
+/// [`Caller`]. A key with limits is also held to its `requests_per_min` and
+/// `budget_usd` here, and kept to [`LIMITED_KEY_PATHS`]. Without any keys,
+/// rejects any request whose `Host` isn't this machine (see
+/// [`host_allowed`]), so that a web page can't reach the router through DNS
 /// rebinding.
-async fn authorize(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    // Unauthenticated: guard against DNS rebinding by checking the Host.
-    if state.api_key.is_none() && state.api_keys.is_empty() {
+async fn authorize(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    if !state.auth.is_enabled() {
         let host = req.headers().get(header::HOST).map(|v| v.to_str().unwrap_or("")).or_else(|| req.uri().host());
-        return match host {
-            Some(host) if !host_allowed(host, &state.allowed_hosts) => ApiError::UnknownHost.into_response(),
-            _ => next.run(req).await,
-        };
+        if let Some(host) = host
+            && !host_allowed(host, &state.allowed_hosts)
+        {
+            return ApiError::UnknownHost.into_response();
+        }
+        req.extensions_mut().insert(Caller::default());
+        return next.run(req).await;
     }
 
-    let query = req.uri().query().unwrap_or("").to_string();
-    let presented = presented_key(req.headers(), &query);
-
-    // Legacy single shared-secret mode.
-    if let Some(expected) = &state.api_key {
-        return match presented {
-            Some(key) if keys_match(&key, expected) => next.run(req).await,
-            _ => ApiError::Unauthorized.into_response(),
-        };
-    }
-
-    // Multi-key mode: look up which configured key was presented.
-    let Some(resolved) = presented.and_then(|key| state.api_keys.get(&key)) else {
+    let query = req.uri().query().unwrap_or("");
+    let Some(credential) = presented_key(req.headers(), query) else {
         return ApiError::Unauthorized.into_response();
     };
-
-    if let Some(limit) = resolved.requests_per_min
-        && let Some(retry_after_secs) = check_rate_limit(&state.rate_limits, &resolved.name, limit)
-    {
-        return ApiError::RateLimited { retry_after_secs }.into_response();
+    let Some(name) = state.auth.authenticate(&credential).await else {
+        return ApiError::Unauthorized.into_response();
+    };
+    let limits = state.auth.limits(&name);
+    if let Some(limits) = &limits {
+        if limits.is_limited() && !LIMITED_KEY_PATHS.contains(&req.uri().path()) {
+            return ApiError::Forbidden(format!("key '{name}' may only use the chat endpoints")).into_response();
+        }
+        if let Some(limit) = limits.requests_per_min
+            && let Some(retry_after_secs) = check_rate_limit(&state.rate_limits, &name, limit)
+        {
+            return ApiError::RateLimited { retry_after_secs }.into_response();
+        }
+        if let Some(budget) = limits.budget_usd {
+            let spent = state.spend.spent(&name);
+            if spent >= budget {
+                return ApiError::BudgetSpent { key: name, spent, budget }.into_response();
+            }
+        }
     }
-
+    req.extensions_mut().insert(Caller { name: Some(name), limits });
     next.run(req).await
 }
 
@@ -222,6 +237,67 @@ fn check_rate_limit(
     } else {
         None
     }
+}
+
+/// Applies what a chat request's caller asked for and may do, before it's
+/// classified and routed:
+///
+/// - `x-router-provider: <name>` sends this one request to that provider
+///   with its model unchanged, skipping `routers` (and failover) — a client
+///   that knows exactly what it wants can say so without a config change.
+/// - A key's `models` limit refuses other models; its `providers` limit
+///   refuses an `x-router-provider` outside it, and with a single provider
+///   pins every request there. With several, [`key_avoid`] keeps routing
+///   among them.
+fn apply_caller(state: &AppState, caller: &Caller, headers: &HeaderMap, req: &mut ChatRequest) -> Result<(), ApiError> {
+    if let Some(value) = headers.get(X_ROUTER_PROVIDER) {
+        let name = value
+            .to_str()
+            .map_err(|_| ApiError::BadRequest(format!("{X_ROUTER_PROVIDER} must be a provider name")))?
+            .trim();
+        if state.router.provider(name).is_none() {
+            return Err(ApiError::BadRequest(format!(
+                "{X_ROUTER_PROVIDER}: no provider named '{name}' is configured (or its API key isn't set)"
+            )));
+        }
+        req.forced_provider = Some(name.to_string());
+    }
+    let Some(limits) = &caller.limits else { return Ok(()) };
+    let key = caller.name.as_deref().unwrap_or_default();
+    if !limits.allows_model(&req.model) {
+        return Err(ApiError::Forbidden(format!("key '{key}' may not use model '{}'", req.model)));
+    }
+    match &req.forced_provider {
+        Some(name) => check_key_provider(caller, name)?,
+        None if limits.providers.len() == 1 => req.forced_provider = Some(limits.providers[0].clone()),
+        None => {}
+    }
+    Ok(())
+}
+
+/// Refuses a forced provider the caller's key may not use.
+fn check_key_provider(caller: &Caller, provider: &str) -> Result<(), ApiError> {
+    match &caller.limits {
+        Some(limits) if !limits.allows_provider(provider) => Err(ApiError::Forbidden(format!(
+            "key '{}' may not use provider '{provider}'",
+            caller.name.as_deref().unwrap_or_default()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Where routing starts for this caller: every provider its key's
+/// `providers` limit leaves out is avoided, so `routers` (and failover) only
+/// pick among the rest.
+fn key_avoid(state: &AppState, caller: &Caller) -> crate::router::Avoid {
+    let mut avoid = crate::router::Avoid::default();
+    if let Some(limits) = &caller.limits
+        && !limits.providers.is_empty()
+    {
+        avoid.providers =
+            state.router.providers().map(|p| p.name.clone()).filter(|name| !limits.allows_provider(name)).collect();
+    }
+    avoid
 }
 
 /// This request's id, generated once by [`assign_request_id`] and threaded
@@ -271,15 +347,6 @@ async fn assign_request_id(State(state): State<AppState>, mut req: Request, next
         response.headers_mut().insert(X_REQUEST_ID, value);
     }
     response
-}
-
-/// Whether `presented` is `expected`, taking as long to say no whichever
-/// byte differs, so a client can't learn the key a byte at a time from how
-/// quickly it's turned away. (It can learn its length.)
-fn keys_match(presented: &str, expected: &str) -> bool {
-    let (presented, expected) = (presented.as_bytes(), expected.as_bytes());
-    presented.len() == expected.len()
-        && std::hint::black_box(presented.iter().zip(expected).fold(0u8, |diff, (a, b)| diff | (a ^ b))) == 0
 }
 
 /// Whether `host`, a `Host` header (port optional), names this machine: an
@@ -808,6 +875,16 @@ enum ApiError {
     RateLimited {
         retry_after_secs: u64,
     },
+    /// The request is malformed in a way the router itself checks.
+    BadRequest(String),
+    /// The caller's key may not do this (see [`KeyLimits`]).
+    Forbidden(String),
+    /// The caller's key has spent its `budget_usd`.
+    BudgetSpent {
+        key: String,
+        spent: f64,
+        budget: f64,
+    },
 }
 
 impl IntoResponse for ApiError {
@@ -851,7 +928,7 @@ impl IntoResponse for ApiError {
             ApiError::NoResponse => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "pipeline stopped without producing a response".to_string())
             }
-            ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "missing or invalid API key".to_string()),
+            ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "missing or invalid API key or token".to_string()),
             ApiError::UnknownHost => (
                 StatusCode::FORBIDDEN,
                 "this router answers requests addressed to localhost or an IP address; add other host names \
@@ -860,6 +937,11 @@ impl IntoResponse for ApiError {
             ),
             ApiError::Feedback(status, message) => (status, message),
             ApiError::RateLimited { .. } => unreachable!("handled above"),
+            ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
+            ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
+            ApiError::BudgetSpent { key, spent, budget } => {
+                (StatusCode::PAYMENT_REQUIRED, format!("key '{key}' has spent ${spent:.4} of its ${budget:.2} budget"))
+            }
         };
 
         (
@@ -960,12 +1042,25 @@ fn broadcast(state: &AppState, event: &RouterEvent) {
 
     if let RouterEvent::Complete { entry, .. } = event {
         record_classification(entry);
+        record_spend(state, entry);
         if let Some(logger) = &state.logger {
             logger.log_line(&line);
         }
     }
 
     let _ = state.events.send(Arc::from(line));
+}
+
+/// Adds what a finished request cost to its key's spend (see [`KeySpend`]).
+/// Every named key's spend is kept, not just those with a `budget_usd`, so
+/// a budget set later starts from what the key really spent.
+fn record_spend(state: &AppState, entry: &LogEntry) {
+    // A streamed request's usage is on the entry; a non-streamed one's is in
+    // its response.
+    let usage = entry.usage.as_ref().or(entry.response.as_ref().map(|r| &r.usage));
+    if let (Some(client), Some(usage)) = (&entry.client, usage) {
+        state.spend.add(client, state.router.request_cost(&entry.provider, &entry.sent_model, usage));
+    }
 }
 
 /// The OTel trace id of the current `tracing` span, if telemetry is enabled
@@ -1123,7 +1218,7 @@ struct DispatchOutcome {
 /// the pipeline finishes (successfully or with an error).
 #[tracing::instrument(
     name = "dispatch",
-    skip(state, req, fwd),
+    skip(state, req, fwd, caller),
     fields(request_id = tracing::field::Empty, provider = tracing::field::Empty,
            model = tracing::field::Empty, tags = tracing::field::Empty)
 )]
@@ -1132,8 +1227,10 @@ async fn dispatch(
     mut req: ChatRequest,
     id: RequestId,
     fwd: ForwardHeaders,
+    caller: Caller,
 ) -> Result<DispatchOutcome, ApiError> {
     let id = id.0;
+    let client = caller.name.clone();
     tracing::Span::current().record("request_id", id);
     let in_flight = state.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
     // Decrement in_flight when this function returns, even on early error exit.
@@ -1169,13 +1266,15 @@ async fn dispatch(
             // the provider/model pair, or the whole provider if it couldn't be
             // reached or rejected the key — up to `failover_attempts` extra
             // tries. Forced-provider requests never fail over — the plugin
-            // that forced the provider chose it deliberately.
+            // (or the client's `x-router-provider`, or its key's single
+            // provider) chose it deliberately.
             let route_model = req.model.clone();
-            let mut avoid = crate::router::Avoid::default();
+            let mut avoid = key_avoid(state, &caller);
             let mut attempts: u32 = 0;
             loop {
                 let (provider, target_model) = match &req.forced_provider {
                     Some(name) => {
+                        check_key_provider(&caller, name)?;
                         let provider =
                             state.router.provider(name).ok_or_else(|| ApiError::NoProvider(route_model.clone()))?;
                         (provider, route_model.clone())
@@ -1241,6 +1340,7 @@ async fn dispatch(
                                 id,
                                 entry: LogEntry {
                                     ts_ms: LogEntry::now_ms(),
+                                    client: client.clone(),
                                     provider: provider_name,
                                     requested_model,
                                     sent_model,
@@ -1287,6 +1387,7 @@ async fn dispatch(
             id,
             entry: LogEntry {
                 ts_ms: LogEntry::now_ms(),
+                client,
                 provider: provider_name,
                 requested_model,
                 sent_model,
@@ -1398,15 +1499,20 @@ enum ClientFormat {
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(id): Extension<RequestId>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     Json(body): Json<openai::OpenAiChatRequest>,
 ) -> Response {
     let fwd = forwarded_headers(&headers);
     let streaming = body.stream;
+    let mut req: ChatRequest = body.into();
+    if let Err(err) = apply_caller(&state, &caller, &headers, &mut req) {
+        return err.into_response();
+    }
     if streaming {
-        dispatch_stream(state, body.into(), ClientFormat::OpenAi, id, fwd).await
+        dispatch_stream(state, req, ClientFormat::OpenAi, id, fwd, caller).await
     } else {
-        match dispatch(&state, body.into(), id, fwd).await {
+        match dispatch(&state, req, id, fwd, caller).await {
             Ok(outcome) => {
                 let response_tags = outcome.response.tags.clone();
                 let usage = outcome.response.usage.clone();
@@ -1433,7 +1539,7 @@ async fn chat_completions(
 /// immediately and `RouterEvent::Complete` when the stream finishes.
 #[tracing::instrument(
     name = "dispatch_stream",
-    skip(state, req, client_format, fwd),
+    skip(state, req, client_format, fwd, caller),
     fields(request_id = tracing::field::Empty, provider = tracing::field::Empty,
            model = tracing::field::Empty, tags = tracing::field::Empty)
 )]
@@ -1443,8 +1549,10 @@ async fn dispatch_stream(
     client_format: ClientFormat,
     id: RequestId,
     fwd: ForwardHeaders,
+    caller: Caller,
 ) -> Response {
     let id = id.0;
+    let client = caller.name.clone();
     tracing::Span::current().record("request_id", id);
     let in_flight = state.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
 
@@ -1465,16 +1573,24 @@ async fn dispatch_stream(
     // is always "before the first byte" — a stream that errors mid-flight
     // after this point is never retried.
     let route_model = req.model.clone();
-    let mut avoid = crate::router::Avoid::default();
+    let mut avoid = key_avoid(&state, &caller);
     let mut attempts: u32 = 0;
     let (chunk_stream, provider_name, sent_model) = loop {
-        let (provider, target_model) = match state.router.resolve_avoiding(
-            &route_model,
-            &req.tags,
-            &req.routes,
-            &req.needed_capabilities(),
-            &avoid,
-        ) {
+        // A forced provider (the client's `x-router-provider`, or its key's
+        // single provider) gets the request with its model unchanged.
+        let resolved = match &req.forced_provider {
+            Some(name) => {
+                if let Err(err) = check_key_provider(&caller, name) {
+                    state.in_flight.fetch_sub(1, Ordering::Relaxed);
+                    return err.into_response();
+                }
+                state.router.provider(name).map(|p| (p, route_model.clone()))
+            }
+            None => {
+                state.router.resolve_avoiding(&route_model, &req.tags, &req.routes, &req.needed_capabilities(), &avoid)
+            }
+        };
+        let (provider, target_model) = match resolved {
             Some(p) => p,
             None => {
                 state.in_flight.fetch_sub(1, Ordering::Relaxed);
@@ -1510,7 +1626,7 @@ async fn dispatch_stream(
             Err(e) => {
                 record_metrics(&provider_name, &sent_model, &requested_model, started.elapsed(), None, true);
                 let kind = note_failure(&state, &provider_name, &sent_model, &e);
-                if kind.should_fail_over() && attempts < state.failover_attempts {
+                if req.forced_provider.is_none() && kind.should_fail_over() && attempts < state.failover_attempts {
                     attempts += 1;
                     tracing::warn!(
                         "upstream {provider_name}/{sent_model} failed ({e:#}); failing over ({attempts}/{} attempts used)",
@@ -1598,6 +1714,7 @@ async fn dispatch_stream(
                     id,
                     entry: LogEntry {
                         ts_ms: LogEntry::now_ms(),
+                        client,
                         provider: provider_name,
                         requested_model,
                         sent_model,
@@ -1632,15 +1749,20 @@ async fn dispatch_stream(
 async fn messages(
     State(state): State<AppState>,
     Extension(id): Extension<RequestId>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     Json(body): Json<anthropic::AnthropicMessagesRequest>,
 ) -> Response {
     let fwd = forwarded_headers(&headers);
     let streaming = body.stream;
+    let mut req: ChatRequest = body.into();
+    if let Err(err) = apply_caller(&state, &caller, &headers, &mut req) {
+        return err.into_response();
+    }
     if streaming {
-        dispatch_stream(state, body.into(), ClientFormat::Anthropic, id, fwd).await
+        dispatch_stream(state, req, ClientFormat::Anthropic, id, fwd, caller).await
     } else {
-        match dispatch(&state, body.into(), id, fwd).await {
+        match dispatch(&state, req, id, fwd, caller).await {
             Ok(outcome) => {
                 let response_tags = outcome.response.tags.clone();
                 let usage = outcome.response.usage.clone();
@@ -1664,15 +1786,20 @@ async fn messages(
 async fn responses_endpoint(
     State(state): State<AppState>,
     Extension(id): Extension<RequestId>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     Json(body): Json<responses::ResponsesRequest>,
 ) -> Response {
     let fwd = forwarded_headers(&headers);
     let streaming = body.stream;
+    let mut req: ChatRequest = body.into();
+    if let Err(err) = apply_caller(&state, &caller, &headers, &mut req) {
+        return err.into_response();
+    }
     if streaming {
-        dispatch_stream(state, body.into(), ClientFormat::Responses, id, fwd).await
+        dispatch_stream(state, req, ClientFormat::Responses, id, fwd, caller).await
     } else {
-        match dispatch(&state, body.into(), id, fwd).await {
+        match dispatch(&state, req, id, fwd, caller).await {
             Ok(outcome) => {
                 let response_tags = outcome.response.tags.clone();
                 let usage = outcome.response.usage.clone();
@@ -1837,14 +1964,6 @@ mod tests {
     }
 
     #[test]
-    fn keys_match_only_the_same_key() {
-        assert!(keys_match("secret123", "secret123"));
-        assert!(!keys_match("secret124", "secret123"));
-        assert!(!keys_match("secret12", "secret123"));
-        assert!(!keys_match("", "secret123"));
-    }
-
-    #[test]
     fn host_allowed_takes_this_machine_by_address_or_localhost() {
         for host in [
             "127.0.0.1",
@@ -1871,6 +1990,22 @@ mod tests {
 
     /// An app with one OpenAI-format provider at `provider`, and `api_key`.
     fn app_with_key(provider: &str, api_key: Option<&str>) -> AxumRouter {
+        let auth = match api_key {
+            Some(key) => {
+                let server = crate::config::ServerConfig {
+                    api_key_env: Some("ROUTER_API_KEY".to_string()),
+                    ..Default::default()
+                };
+                Auth::from_config(&server, |_| Some(key.to_string())).unwrap()
+            }
+            None => Auth::none(),
+        };
+        app_with_auth(provider, auth).0
+    }
+
+    /// An app with one OpenAI-format provider at `provider` that lets in
+    /// what `auth` accepts, and its dashboard feed.
+    fn app_with_auth(provider: &str, auth: Auth) -> (AxumRouter, broadcast::Receiver<Arc<str>>) {
         let config: Config = toml::from_str(&format!(
             r#"
             [[providers]]
@@ -1883,6 +2018,7 @@ mod tests {
             "#
         ))
         .unwrap();
+        let (events, logged) = broadcast::channel(8);
         let state = AppState {
             router: Arc::new(ModelRouter::from_config(&config).unwrap()),
             client: reqwest::Client::new(),
@@ -1890,18 +2026,18 @@ mod tests {
             plugins: Arc::new(PluginRegistry::from_config(&config)),
             classifiers: Arc::new(ClassifierRegistry::from_config(&config).unwrap()),
             response_classifiers: Arc::new(ResponseClassifierRegistry::from_config(&config)),
-            events: broadcast::channel(8).0,
+            events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: api_key.map(str::to_string),
+            auth: Arc::new(auth),
             allowed_hosts: Vec::new(),
-            api_keys: std::collections::HashMap::new(),
+            spend: Arc::new(crate::spend::KeySpend::in_memory()),
             rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             request_timeout: None,
             failover_attempts: 0,
             decisions: None,
         };
-        build_app(state, true)
+        (build_app(state, true), logged)
     }
 
     /// Status of `POST /v1/chat/completions` on `router`, sent with `Host:
@@ -1954,6 +2090,52 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(status_for(&router, "localhost:8090", &[]).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_log_names_the_key_or_kith_identity_that_let_a_request_in() {
+        use crate::auth::tests::{TestHub, serve_hub};
+
+        let hub = TestHub::new(7, "k1");
+        let issuer = serve_hub(hub.jwks()).await;
+        let server: crate::config::ServerConfig = toml::from_str(&format!(
+            r#"
+            [api_keys]
+            laptop = "LAPTOP_KEY"
+            ci     = "CI_KEY"
+
+            [kith]
+            issuer   = "{issuer}"
+            audience = "api://llm-router"
+            subjects = ["did:kith:host"]
+            "#
+        ))
+        .unwrap();
+        let auth = Auth::from_config(&server, |var| Some(format!("{var}-secret"))).unwrap();
+        let (app, mut logged) = app_with_auth(&echo_model_provider().await, auth);
+        let router = serve(app).await;
+
+        for (header, value, client) in [
+            ("x-api-key", "LAPTOP_KEY-secret".to_string(), "laptop"),
+            ("authorization", "Bearer CI_KEY-secret".to_string(), "ci"),
+            (
+                "authorization",
+                format!("Bearer {}", hub.token(&issuer, "api://llm-router", "did:kith:host", json!({}))),
+                "did:kith:host",
+            ),
+        ] {
+            assert_eq!(status_for(&router, "router.example", &[(header, &value)]).await, StatusCode::OK, "{client}");
+            assert_eq!(completed(&mut logged).await["client"], client);
+        }
+
+        let stranger = hub.token(&issuer, "api://llm-router", "did:kith:mallory", json!({}));
+        let bearer = format!("Bearer {stranger}");
+        assert_eq!(
+            status_for(&router, "router.example", &[("authorization", &bearer)]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(status_for(&router, "router.example", &[("x-api-key", "")]).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status_for(&router, "router.example", &[]).await, StatusCode::UNAUTHORIZED);
     }
 
     /// Serves `app` on a free local port and returns its base URL.
@@ -2048,9 +2230,9 @@ mod tests {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: None,
+            auth: Arc::new(crate::auth::Auth::none()),
             allowed_hosts: Vec::new(),
-            api_keys: std::collections::HashMap::new(),
+            spend: Arc::new(crate::spend::KeySpend::in_memory()),
             rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             request_timeout: None,
             failover_attempts: 2,
@@ -2134,9 +2316,9 @@ mod tests {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: None,
+            auth: Arc::new(crate::auth::Auth::none()),
             allowed_hosts: Vec::new(),
-            api_keys: std::collections::HashMap::new(),
+            spend: Arc::new(crate::spend::KeySpend::in_memory()),
             rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             request_timeout: None,
             failover_attempts: 2,
@@ -2224,9 +2406,9 @@ mod tests {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: None,
+            auth: Arc::new(Auth::none()),
             allowed_hosts: Vec::new(),
-            api_keys: std::collections::HashMap::new(),
+            spend: Arc::new(crate::spend::KeySpend::in_memory()),
             rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             request_timeout: None,
             failover_attempts: 0,
@@ -2316,9 +2498,9 @@ mod tests {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: None,
+            auth: Arc::new(Auth::none()),
             allowed_hosts: Vec::new(),
-            api_keys: std::collections::HashMap::new(),
+            spend: Arc::new(crate::spend::KeySpend::in_memory()),
             rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             request_timeout: None,
             failover_attempts: 0,
@@ -2457,9 +2639,9 @@ mod tests {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: None,
+            auth: Arc::new(Auth::none()),
             allowed_hosts: Vec::new(),
-            api_keys: std::collections::HashMap::new(),
+            spend: Arc::new(crate::spend::KeySpend::in_memory()),
             rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             request_timeout: None,
             failover_attempts: 0,
@@ -2631,9 +2813,9 @@ mod tests {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: None,
+            auth: Arc::new(Auth::none()),
             allowed_hosts: Vec::new(),
-            api_keys: std::collections::HashMap::new(),
+            spend: Arc::new(crate::spend::KeySpend::in_memory()),
             rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             request_timeout: None,
             failover_attempts: 0,
@@ -3005,9 +3187,9 @@ mod tests {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key: None,
+            auth: Arc::new(crate::auth::Auth::none()),
             allowed_hosts: Vec::new(),
-            api_keys: std::collections::HashMap::new(),
+            spend: Arc::new(crate::spend::KeySpend::in_memory()),
             rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             request_timeout: None,
             failover_attempts: 0,
@@ -3085,13 +3267,24 @@ mod tests {
         assert!(header_value(&response, X_REQUEST_ID).is_some());
     }
 
+    /// An `Auth` that accepts `keys`, each `(name, limits)`; a key's secret
+    /// is `secret-<its env var>`.
+    fn auth_with(keys: &[(&str, KeyLimits)]) -> Auth {
+        let server = crate::config::ServerConfig {
+            api_keys: keys
+                .iter()
+                .map(|(name, limits)| (name.to_string(), crate::config::ApiKeyEntry::Limited(limits.clone())))
+                .collect(),
+            ..Default::default()
+        };
+        Auth::from_config(&server, |var| Some(format!("secret-{var}"))).unwrap()
+    }
+
     #[tokio::test]
     async fn multi_key_mode_rejects_unknown_key_and_rate_limits_known_key() {
         let mut state = test_state();
-        state.api_keys.insert(
-            "secret-1".to_string(),
-            ResolvedApiKey { name: "claude-code".to_string(), requests_per_min: Some(1) },
-        );
+        let limits = KeyLimits { env: "K1".to_string(), requests_per_min: Some(1), ..KeyLimits::default() };
+        state.auth = Arc::new(auth_with(&[("claude-code", limits)]));
 
         let unauthorized = {
             use tower::ServiceExt;
@@ -3114,7 +3307,7 @@ mod tests {
                 .method("POST")
                 .uri("/v1/chat/completions")
                 .header(header::CONTENT_TYPE, "application/json")
-                .header("x-api-key", "secret-1")
+                .header("x-api-key", "secret-K1")
                 .body(Body::from(r#"{"model":"whatever","messages":[]}"#))
                 .unwrap();
             app.oneshot(request).await.unwrap()
@@ -3126,5 +3319,238 @@ mod tests {
         let second = with_valid_key(state).await;
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(header_value(&second, "retry-after").is_some());
+    }
+
+    /// A provider that answers `<name>:<model it was asked for>`, streamed or
+    /// not, and bills every request as 1M input tokens.
+    async fn named_provider(name: &'static str) -> String {
+        serve(AxumRouter::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                let content = format!("{name}:{}", body["model"].as_str().unwrap_or_default());
+                let usage = json!({"prompt_tokens": 1_000_000, "completion_tokens": 0, "total_tokens": 1_000_000});
+                if body["stream"].as_bool() == Some(true) {
+                    let chunk = json!({
+                        "id": "c", "object": "chat.completion.chunk", "model": body["model"],
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                        "usage": usage,
+                    });
+                    let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                    return ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response();
+                }
+                Json(json!({
+                    "id": "c", "object": "chat.completion", "model": body["model"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                    "usage": usage,
+                }))
+                .into_response()
+            }),
+        ))
+        .await
+    }
+
+    /// Providers "a" ($1 per 1M tokens), "b" ($2) and "c" ($3); `routers`
+    /// sends every request to "a" as model "a-model", then falls back to
+    /// any provider. Returns the app and its key spend.
+    async fn three_provider_app(auth: Auth) -> (AxumRouter, Arc<KeySpend>) {
+        let (a, b, c) = (named_provider("a").await, named_provider("b").await, named_provider("c").await);
+        let config: Config = toml::from_str(&format!(
+            r#"
+            [[providers]]
+            name = "a"
+            format = "openai"
+            base_url = "{a}/v1"
+            cost_per_1m_tokens = 1.0
+
+            [[providers]]
+            name = "b"
+            format = "openai"
+            base_url = "{b}/v1"
+            cost_per_1m_tokens = 2.0
+
+            [[providers]]
+            name = "c"
+            format = "openai"
+            base_url = "{c}/v1"
+            cost_per_1m_tokens = 3.0
+
+            [[routers]]
+            type = "prefix"
+            model_prefix = ""
+            provider = "a"
+            rewrite_model = "a-model"
+
+            [[routers]]
+            type = "fallback"
+            "#
+        ))
+        .unwrap();
+        let (events, _) = broadcast::channel(64);
+        let spend = Arc::new(KeySpend::in_memory());
+        let state = AppState {
+            router: Arc::new(ModelRouter::from_config(&config).unwrap()),
+            client: reqwest::Client::new(),
+            logger: None,
+            plugins: Arc::new(PluginRegistry::from_config(&config)),
+            classifiers: Arc::new(ClassifierRegistry::from_config(&config).unwrap()),
+            response_classifiers: Arc::new(ResponseClassifierRegistry::from_config(&config)),
+            events,
+            in_flight: Arc::new(AtomicU64::new(0)),
+            next_id: Arc::new(AtomicU64::new(0)),
+            auth: Arc::new(auth),
+            spend: spend.clone(),
+            allowed_hosts: Vec::new(),
+            rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            request_timeout: None,
+            failover_attempts: 0,
+            decisions: None,
+        };
+        (build_app(state, true), spend)
+    }
+
+    /// Sends a chat request for `model` with `headers`; returns the status
+    /// and the reply's text (the provider's `<name>:<model>`, or the error).
+    async fn ask(app: &AxumRouter, model: &str, headers: &[(&str, &str)], stream: bool) -> (StatusCode, String) {
+        use tower::ServiceExt;
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::HOST, "localhost");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let body = json!({"model": model, "stream": stream, "messages": [{"role": "user", "content": "hi"}]});
+        let response = app.clone().oneshot(request.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if !status.is_success() {
+            return (status, text);
+        }
+        let reply = if stream {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                .filter_map(|v| v["choices"][0]["delta"]["content"].as_str().map(str::to_string))
+                .collect::<String>()
+        } else {
+            serde_json::from_str::<Value>(&text).unwrap()["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        (status, reply)
+    }
+
+    #[tokio::test]
+    async fn x_router_provider_sends_one_request_to_that_provider_with_its_model() {
+        let (app, _) = three_provider_app(Auth::none()).await;
+        // Without the header, routers decide (and rewrite the model).
+        assert_eq!(ask(&app, "claude-opus-5-5", &[], false).await, (StatusCode::OK, "a:a-model".to_string()));
+        // With it, the named provider gets the request, model unchanged...
+        let pinned = [("x-router-provider", "b")];
+        assert_eq!(
+            ask(&app, "claude-opus-5-5", &pinned, false).await,
+            (StatusCode::OK, "b:claude-opus-5-5".to_string())
+        );
+        // ...streamed too.
+        assert_eq!(
+            ask(&app, "claude-opus-5-5", &pinned, true).await,
+            (StatusCode::OK, "b:claude-opus-5-5".to_string())
+        );
+        // An unknown provider is the client's mistake.
+        let (status, body) = ask(&app, "m", &[("x-router-provider", "nope")], false).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("no provider named 'nope'"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_key_with_one_provider_is_pinned_to_it() {
+        let limits = KeyLimits { env: "LT".to_string(), providers: vec!["b".to_string()], ..KeyLimits::default() };
+        let (app, _) = three_provider_app(auth_with(&[("lt", limits)])).await;
+        let key = [("x-api-key", "secret-LT")];
+        assert_eq!(ask(&app, "claude-opus-5-5", &key, false).await, (StatusCode::OK, "b:claude-opus-5-5".to_string()));
+        assert_eq!(ask(&app, "claude-opus-5-5", &key, true).await, (StatusCode::OK, "b:claude-opus-5-5".to_string()));
+        // Asking for a provider outside the key's list is refused.
+        let (status, body) = ask(&app, "m", &[("x-api-key", "secret-LT"), ("x-router-provider", "a")], false).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("may not use provider 'a'"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_key_with_several_providers_is_routed_among_them() {
+        let limits = KeyLimits {
+            env: "LT".to_string(),
+            providers: vec!["b".to_string(), "c".to_string()],
+            ..KeyLimits::default()
+        };
+        let (app, _) = three_provider_app(auth_with(&[("lt", limits)])).await;
+        // The prefix rule wants "a"; "a" is avoided, so the fallback rule picks b or c.
+        for stream in [false, true] {
+            let (status, reply) = ask(&app, "m", &[("x-api-key", "secret-LT")], stream).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(reply.starts_with("b:") || reply.starts_with("c:"), "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_with_models_refuses_other_models() {
+        let limits = KeyLimits { env: "LT".to_string(), models: vec!["claude-".to_string()], ..KeyLimits::default() };
+        let (app, _) = three_provider_app(auth_with(&[("lt", limits)])).await;
+        let key = [("x-api-key", "secret-LT")];
+        assert_eq!(ask(&app, "claude-opus-5-5", &key, false).await.0, StatusCode::OK);
+        let (status, body) = ask(&app, "gpt-4o", &key, false).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("may not use model 'gpt-4o'"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_key_stops_at_its_budget() {
+        // "b" bills $2 a request; a $3 budget allows two requests (the check
+        // is before each one), then refuses with 402.
+        let limits = KeyLimits {
+            env: "LT".to_string(),
+            providers: vec!["b".to_string()],
+            budget_usd: Some(3.0),
+            ..KeyLimits::default()
+        };
+        let free = KeyLimits { env: "FREE".to_string(), ..KeyLimits::default() };
+        let (app, spend) = three_provider_app(auth_with(&[("lt", limits), ("free", free)])).await;
+        let key = [("x-api-key", "secret-LT")];
+        assert_eq!(ask(&app, "m", &key, false).await.0, StatusCode::OK);
+        assert!((spend.spent("lt") - 2.0).abs() < 1e-9, "after one request: {}", spend.spent("lt"));
+        assert_eq!(ask(&app, "m", &key, true).await.0, StatusCode::OK); // streamed requests count too
+        assert!((spend.spent("lt") - 4.0).abs() < 1e-9, "{}", spend.spent("lt"));
+        let (status, body) = ask(&app, "m", &key, false).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+        assert!(body.contains("has spent $4.0000 of its $3.00 budget"), "{body}");
+        // Another key is unaffected, and its spend is kept too.
+        assert_eq!(ask(&app, "m", &[("x-api-key", "secret-FREE")], false).await.0, StatusCode::OK);
+        assert!((spend.spent("free") - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn a_limited_key_only_reaches_the_chat_endpoints() {
+        use tower::ServiceExt;
+        let limits = KeyLimits { env: "LT".to_string(), models: vec!["claude-".to_string()], ..KeyLimits::default() };
+        let free = KeyLimits { env: "FREE".to_string(), ..KeyLimits::default() };
+        let (app, _) = three_provider_app(auth_with(&[("lt", limits), ("free", free)])).await;
+        for (method, path, key, expected) in [
+            ("POST", "/v1/embeddings", "secret-LT", StatusCode::FORBIDDEN),
+            ("GET", "/dashboard", "secret-LT", StatusCode::FORBIDDEN),
+            ("GET", "/v1/models", "secret-LT", StatusCode::OK),
+            ("GET", "/dashboard", "secret-FREE", StatusCode::OK),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("x-api-key", key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{method} {path} with {key}");
+        }
     }
 }

@@ -20,10 +20,19 @@ This entirely replaces the older `routes` + `default_providers` /
 
 ## Bypassing the chain: `forced_provider`
 
-A [plugin](plugins.md) (e.g. `pareto-router`) can set
-`ChatRequest.forced_provider` during its `pre_request` hook. If set, the
-`routers` chain is skipped entirely and the request goes straight to that
-named provider, with the model left unchanged.
+Three things can send a request straight to one named provider, with the
+model left unchanged and the `routers` chain (and failover) skipped:
+
+- the client, with an `x-router-provider: <provider name>` request header —
+  for a client that knows exactly which provider and model it wants, without
+  changing the routing everyone else gets. An unknown provider (or one whose
+  API key isn't set) gets `400`.
+- an API key limited to a single provider (`providers = ["anthropic"]` in
+  `[server.api_keys]` — see [security.md](security.md#limits-per-key)).
+- a [plugin](plugins.md) (e.g. `pareto-router`), by setting
+  `ChatRequest.forced_provider` during its `pre_request` hook.
+
+This works for streaming and non-streaming requests alike.
 
 ## Rule types
 

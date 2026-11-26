@@ -303,6 +303,21 @@ impl ModelRouter {
         }
     }
 
+    /// Dollars a request that used `usage` cost on `provider`/`model`: the
+    /// model's own input and output prices when `pricing_file` or discovery
+    /// gave them, else the provider's `cost_per_1m_tokens` for every token.
+    /// `0` for a provider that isn't configured (e.g. a plugin answered).
+    pub fn request_cost(&self, provider: &str, model: &str, usage: &crate::canonical::Usage) -> f64 {
+        let (input, output) = (f64::from(usage.input_tokens), f64::from(usage.output_tokens));
+        let info = self.model_info(provider, model).or_else(|| self.model_info(provider, alias_of(model)));
+        match info {
+            Some(ModelInfo { prompt_cost_per_1m: Some(prompt), completion_cost_per_1m: Some(completion), .. }) => {
+                (input * prompt + output * completion) / 1e6
+            }
+            _ => self.provider_configs.get(provider).map_or(0.0, |pc| pc.cost_per_1m_tokens * (input + output) / 1e6),
+        }
+    }
+
     /// Whether `model` supports every capability in `needed`. A model with
     /// no known capabilities (not Ollama, or not yet/never discovered) is
     /// treated as supporting everything — capability filtering is opt-in by

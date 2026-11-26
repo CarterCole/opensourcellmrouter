@@ -1,3 +1,4 @@
+mod auth;
 mod canonical;
 mod classifiers;
 mod config;
@@ -9,6 +10,7 @@ mod provider;
 mod ratelimit;
 mod router;
 mod server;
+mod spend;
 mod tui;
 mod watch;
 
@@ -98,37 +100,23 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let api_key = config
-        .server
-        .api_key_env
-        .as_ref()
-        .map(|var| {
-            std::env::var(var).with_context(|| format!("[server] api_key_env = \"{var}\" but that variable is not set"))
-        })
-        .transpose()?;
-    config.server.check_exposure(api_key.is_some())?;
-
-    let api_keys: std::collections::HashMap<String, server::ResolvedApiKey> = config
-        .server
-        .api_keys
-        .iter()
-        .map(|k| {
-            let value = std::env::var(&k.env).with_context(|| {
-                format!("[[server.api_keys]] name = \"{}\" env = \"{}\" but that variable is not set", k.name, k.env)
-            })?;
-            Ok((value, server::ResolvedApiKey { name: k.name.clone(), requests_per_min: k.requests_per_min }))
-        })
-        .collect::<anyhow::Result<_>>()?;
-
-    // Multi-key mode (api_keys non-empty) replaces legacy single-key mode
-    // entirely, rather than composing with it, so "which key authenticated
-    // this request" stays unambiguous for rate-limiting/logging.
-    if !api_keys.is_empty() && api_key.is_some() {
-        tracing::warn!(
-            "both [server] api_key_env and [[server.api_keys]] are set; api_key_env is ignored while api_keys is non-empty"
-        );
+    let auth = auth::Auth::from_config(&config.server, |var| std::env::var(var).ok())?;
+    config.server.check_exposure(auth.is_enabled())?;
+    for line in auth.describe() {
+        tracing::info!("{line}");
     }
-    let api_key = if api_keys.is_empty() { api_key } else { None };
+    auth.prefetch().await;
+    for (key, provider) in auth.limited_providers() {
+        if !config.providers.iter().any(|p| p.name == provider) {
+            anyhow::bail!("[server.api_keys] {key}: providers names '{provider}', which isn't a configured provider");
+        }
+        if model_router.provider(provider).is_none() {
+            tracing::warn!(
+                "[server.api_keys] {key} may use provider '{provider}', which is skipped (its key isn't set)"
+            );
+        }
+    }
+    let spend = spend::KeySpend::load(&config.server.key_spend_file)?;
 
     let plugin_registry = Arc::new(plugins::PluginRegistry::from_config(&config));
     let classifier_registry = Arc::new(classifiers::ClassifierRegistry::from_config(&config)?);
@@ -162,9 +150,9 @@ async fn main() -> anyhow::Result<()> {
             events,
             in_flight: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(0)),
-            api_key,
+            auth: Arc::new(auth),
+            spend: Arc::new(spend),
             allowed_hosts: config.server.allowed_hosts.clone(),
-            api_keys,
             rate_limits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             request_timeout: match config.server.request_timeout_secs {
                 0 => None,

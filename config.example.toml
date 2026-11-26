@@ -25,15 +25,25 @@ dashboard = true
 # failover_attempts = 2
 # Set host = "0.0.0.0" to accept connections from other machines (e.g. for
 # launch-coding-agent.sh's remote host:port use). The router won't start
-# that way without api_key_env — see docs/security.md.
+# that way without a credential — see docs/security.md.
 # api_key_env = "ROUTER_API_KEY"
-#
-# Or, for multiple named clients each with their own rate limit (replaces
-# api_key_env entirely when used — see docs/security.md):
-# [[server.api_keys]]
-# name             = "claude-code"
-# env              = "CLAUDE_CODE_KEY"
-# requests_per_min = 60
+
+# A key per client, named in the request log (name = env var holding its key),
+# or a table that also limits it: requests_per_min, providers (one = pinned),
+# model name prefixes, and a dollar budget kept in key_spend_file — see
+# docs/security.md.
+# [server.api_keys]
+# laptop        = "ROUTER_KEY_LAPTOP"
+# claude-code   = { env = "CLAUDE_CODE_KEY", requests_per_min = 60 }
+# livetranslate = { env = "ROUTER_KEY_LT", providers = ["anthropic"], models = ["claude-"], budget_usd = 5.0 }
+# key_spend_file = "key-spend.json"   # under [server]
+
+# Short-lived access tokens from a kith hub, for clients that can't keep a
+# secret (e.g. micro VMs) — see docs/security.md.
+# [server.kith]
+# issuer   = "https://hub.example"
+# audience = "api://llm-router"
+# subjects = ["did:kith:…"]
 
 [logging]
 enabled = true
