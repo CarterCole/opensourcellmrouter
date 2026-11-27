@@ -309,8 +309,9 @@ pub struct ServerConfig {
     /// also limits what the key may do (see [`KeyLimits`]). Any of them (or
     /// `api_key_env`'s) gets in.
     pub api_keys: IndexMap<String, ApiKeyEntry>,
-    /// Where each key's running spend is kept, so `budget_usd` holds across
-    /// restarts. A relative path resolves against the working directory.
+    /// Where each key's running spend is kept, in total and per UTC day, so
+    /// `budget_usd` and `daily_budget_usd` hold across restarts. A relative
+    /// path resolves against the working directory.
     pub key_spend_file: String,
     /// Accept access tokens a kith hub signs for this router, in place of a
     /// key — see [`KithAuthConfig`].
@@ -413,7 +414,7 @@ pub(crate) fn is_loopback(host: &str) -> bool {
 
 /// One `[server.api_keys]` entry: the env var holding the key, or a table
 /// that also limits the key, e.g.
-/// `livetranslate = { env = "ROUTER_KEY_LT", providers = ["anthropic"], models = ["claude-"], budget_usd = 5.0 }`.
+/// `livetranslate = { env = "ROUTER_KEY_LT", providers = ["anthropic"], models = ["claude-"], budget_usd = 5.0, daily_budget_usd = 1.0 }`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum ApiKeyEntry {
@@ -454,6 +455,11 @@ pub struct KeyLimits {
     /// `[server] key_spend_file`. Once spent, its requests get `402`.
     #[serde(default)]
     pub budget_usd: Option<f64>,
+    /// Dollars this key may spend per UTC day (midnight to midnight UTC),
+    /// priced and kept like `budget_usd`. Once today's is spent, its
+    /// requests get `429` with `Retry-After` until 00:00 UTC.
+    #[serde(default)]
+    pub daily_budget_usd: Option<f64>,
 }
 
 impl KeyLimits {
@@ -461,7 +467,10 @@ impl KeyLimits {
     /// gets the chat endpoints: the passthrough endpoints (embeddings,
     /// images, audio) and the dashboard bypass these limits.
     pub fn is_limited(&self) -> bool {
-        !self.providers.is_empty() || !self.models.is_empty() || self.budget_usd.is_some()
+        !self.providers.is_empty()
+            || !self.models.is_empty()
+            || self.budget_usd.is_some()
+            || self.daily_budget_usd.is_some()
     }
 
     /// Whether this key may ask for `model`.
@@ -820,16 +829,33 @@ mod tests {
         assert!(lt.allows_model("claude-opus-5-5") && !lt.allows_model("gpt-4o"));
         assert!(lt.allows_provider("anthropic") && !lt.allows_provider("openai"));
         assert_eq!(config.server.key_spend_file, "key-spend.json");
+        assert_eq!(lt.daily_budget_usd, None);
 
         // A misspelled limit is an error, not a silently unlimited key.
-        let typo = toml::from_str::<Config>(
+        for typo in [r#"lt = { env = "K", budget = 5.0 }"#, r#"lt = { env = "K", daily_budget = 1.0 }"#] {
+            let parsed = toml::from_str::<Config>(&format!("providers = []\n[server.api_keys]\n{typo}\n"));
+            assert!(parsed.is_err(), "{typo}");
+        }
+    }
+
+    #[test]
+    fn a_key_takes_a_daily_budget_alongside_its_total_one() {
+        let config: Config = toml::from_str(
             r#"
             providers = []
             [server.api_keys]
-            lt = { env = "K", budget = 5.0 }
+            livetranslate = { env = "ROUTER_KEY_LT", providers = ["anthropic"], models = ["claude-"], budget_usd = 5.0, daily_budget_usd = 1.0 }
+            daily_only = { env = "ROUTER_KEY_D", daily_budget_usd = 0.5 }
             "#,
-        );
-        assert!(typo.is_err());
+        )
+        .unwrap();
+        let lt = config.server.api_keys["livetranslate"].limits();
+        assert_eq!((lt.budget_usd, lt.daily_budget_usd), (Some(5.0), Some(1.0)));
+        // A daily budget alone limits the key (to the chat endpoints, which
+        // are the ones that count spend).
+        let daily_only = config.server.api_keys["daily_only"].limits();
+        assert_eq!((daily_only.budget_usd, daily_only.daily_budget_usd), (None, Some(0.5)));
+        assert!(daily_only.is_limited());
     }
 
     #[test]

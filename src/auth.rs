@@ -174,10 +174,12 @@ fn check_limits(name: &str, limits: &KeyLimits) -> anyhow::Result<()> {
     if limits.providers.iter().any(|p| p.is_empty()) {
         bail!("[server.api_keys] {name}: providers has an empty name");
     }
-    if let Some(budget) = limits.budget_usd
-        && !(budget.is_finite() && budget >= 0.0)
-    {
-        bail!("[server.api_keys] {name}: budget_usd must be a number of dollars, 0 or more");
+    for (setting, budget) in [("budget_usd", limits.budget_usd), ("daily_budget_usd", limits.daily_budget_usd)] {
+        if let Some(budget) = budget
+            && !(budget.is_finite() && budget >= 0.0)
+        {
+            bail!("[server.api_keys] {name}: {setting} must be a number of dollars, 0 or more");
+        }
     }
     if limits.requests_per_min == Some(0) {
         bail!("[server.api_keys] {name}: requests_per_min = 0 would refuse every request");
@@ -506,10 +508,25 @@ pub(crate) mod tests {
             KeyLimits { env: "LT".into(), providers: vec![String::new()], ..KeyLimits::default() },
             KeyLimits { env: "LT".into(), budget_usd: Some(-1.0), ..KeyLimits::default() },
             KeyLimits { env: "LT".into(), budget_usd: Some(f64::NAN), ..KeyLimits::default() },
+            KeyLimits { env: "LT".into(), daily_budget_usd: Some(-0.5), ..KeyLimits::default() },
+            KeyLimits { env: "LT".into(), daily_budget_usd: Some(f64::INFINITY), ..KeyLimits::default() },
             KeyLimits { env: "LT".into(), requests_per_min: Some(0), ..KeyLimits::default() },
         ] {
             assert!(Auth::from_config(&limited("lt", bad.clone()), |_| Some("s".into())).is_err(), "{bad:?}");
         }
+        let err = Auth::from_config(
+            &limited("lt", KeyLimits { env: "LT".into(), daily_budget_usd: Some(-1.0), ..KeyLimits::default() }),
+            |_| Some("s".into()),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("daily_budget_usd"), "{err}");
+
+        // A daily budget alone makes the key limited, so its limits are looked up.
+        let daily = KeyLimits { env: "LT".into(), daily_budget_usd: Some(1.0), ..KeyLimits::default() };
+        let auth = Auth::from_config(&limited("lt", daily.clone()), |_| Some("s".into())).unwrap();
+        assert_eq!(auth.limits("lt").as_deref(), Some(&daily));
     }
 
     fn server(api_key_env: Option<&str>, api_keys: &[(&str, &str)]) -> ServerConfig {

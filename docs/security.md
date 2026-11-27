@@ -109,7 +109,7 @@ Give a key a table instead of a variable name to limit it:
 [server.api_keys]
 laptop        = "ROUTER_KEY_LAPTOP"     # no limits
 claude-code   = { env = "CLAUDE_CODE_KEY", requests_per_min = 60 }
-livetranslate = { env = "ROUTER_KEY_LT", providers = ["anthropic"], models = ["claude-"], budget_usd = 5.0 }
+livetranslate = { env = "ROUTER_KEY_LT", providers = ["anthropic"], models = ["claude-"], budget_usd = 5.0, daily_budget_usd = 1.0 }
 ```
 
 | field | what it does |
@@ -119,21 +119,62 @@ livetranslate = { env = "ROUTER_KEY_LT", providers = ["anthropic"], models = ["c
 | `providers` | providers this key's requests may go to. With one, every request goes there with its model unchanged, skipping `routers` and failover. With several, `routers` and failover only pick among them. An `x-router-provider` outside the list gets `403` |
 | `models` | model name prefixes the key may ask for, e.g. `["claude-"]`; any other model gets `403` |
 | `budget_usd` | dollars the key may spend in total. Each finished request is priced from its provider's `pricing_file` (or `cost_per_1m_tokens`) and added to the key's spend in `[server] key_spend_file` (default `key-spend.json`, kept across restarts). Once spend reaches the budget, the key's requests get `402 Payment Required` |
+| `daily_budget_usd` | dollars the key may spend per UTC day, priced and kept like `budget_usd`. Once today's spend reaches it, the key's requests get `429 Too Many Requests` until the next 00:00 UTC (see below) |
 
-A key with `providers`, `models` or `budget_usd` only reaches the chat
-endpoints (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`) and
-`/v1/models`: the passthrough endpoints (embeddings, images, audio) would
-bypass its limits, and the dashboard shows every client's requests. Other
-paths get `403`.
+A key with `providers`, `models`, `budget_usd` or `daily_budget_usd` only
+reaches the chat endpoints (`/v1/chat/completions`, `/v1/messages`,
+`/v1/responses`) and `/v1/models`: the passthrough endpoints (embeddings,
+images, audio) would bypass its limits, and the dashboard shows every
+client's requests. Other paths get `403`.
 
 The spend file records every named key, limited or not, so a budget added
 later starts from what that key really spent. To raise a budget, change
 `budget_usd` and restart; to start a key over, edit or delete its entry in
 the file while the router is stopped. A spend file that exists but can't be
 read stops the router from starting rather than give every key its whole
-budget back. A misspelled field (e.g. `budget = 5`) also stops it, and so do
-a `providers` entry that isn't a configured provider, an empty model prefix,
-or `requests_per_min = 0`.
+budget back. A misspelled field (e.g. `budget = 5` or `daily_budget = 1`)
+also stops it, and so do a negative budget, a `providers` entry that isn't
+a configured provider, an empty model prefix, or `requests_per_min = 0`.
+
+Both budgets are checked before each request, against what earlier requests
+cost once they finished, so a request already under way is never cut off
+and spend can end up a little past a budget.
+
+#### Daily budgets
+
+A day is a UTC day: `daily_budget_usd` resets at 00:00 UTC whatever the
+router host's time zone, the same day the providers' `rate_limit` daily
+budgets use. A request counts on the day it finishes. The spend file keeps
+each key's spend per day next to its total, for the last 31 days:
+
+```json
+{
+  "keys": { "livetranslate": 0.42 },
+  "days": { "2026-11-27": { "livetranslate": 0.12 } }
+}
+```
+
+A file from a router that predates daily budgets (`keys` only) loads as it
+is, with nothing spent today, and an older router reading the new file
+ignores `days`. To give a key the rest of today back, delete today's entry
+for it while the router is stopped.
+
+The two budgets answer differently, so a client can tell "come back
+tomorrow" from "this key is done":
+
+| | total `budget_usd` spent | today's `daily_budget_usd` spent |
+|---|---|---|
+| status | `402 Payment Required` | `429 Too Many Requests` |
+| `error.code` | `budget_spent` | `daily_budget_spent` |
+| headers | — | `Retry-After`: seconds to the next 00:00 UTC; `x-should-retry: false` |
+| body | `error.message` | `error.message`, and `error.resets_at` (e.g. `2026-11-28T00:00:00Z`) |
+
+A key with both gone gets `402`. `x-should-retry: false` tells the
+Anthropic and OpenAI SDKs not to retry the `429`: without it they retry, and
+current versions sleep out the whole `Retry-After` first, leaving the call
+hanging until midnight. A client that wants to wait can still read
+`Retry-After` and come back then. The router's other `429`s
+(`requests_per_min`, a provider's `rate_limit`) have no `error.code`.
 
 ## `[server.kith]`
 

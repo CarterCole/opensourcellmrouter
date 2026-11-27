@@ -34,7 +34,7 @@ use crate::logging::{LogEntry, RequestLogger, RouterEvent};
 use crate::plugins::{Flow, Plugin, PluginContext, PluginRegistry, Stage};
 use crate::provider::{ForwardHeaders, Provider, ProxyResponse};
 use crate::router::ModelRouter;
-use crate::spend::KeySpend;
+use crate::spend::{KeySpend, UtcDay};
 use reqwest::Method;
 
 /// Embedded dashboard page, served at `/dashboard` when enabled.
@@ -59,7 +59,8 @@ pub struct AppState {
     /// The keys and tokens that reach any route other than `/health` — see
     /// [`authorize`]. With none configured the server is unauthenticated.
     pub auth: Arc<Auth>,
-    /// What each key has spent, for `budget_usd` — see [`KeySpend`].
+    /// What each key has spent, for `budget_usd` and `daily_budget_usd` — see
+    /// [`KeySpend`].
     pub spend: Arc<KeySpend>,
     /// Host names an unauthenticated server answers to besides `localhost`
     /// and IP addresses (`[server] allowed_hosts`) — see [`host_allowed`].
@@ -168,11 +169,11 @@ const LIMITED_KEY_PATHS: [&str; 4] = ["/v1/chat/completions", "/v1/messages", "/
 
 /// Rejects any request that doesn't present a key or token `state.auth`
 /// accepts, when it has any; otherwise passes the request on with its
-/// [`Caller`]. A key with limits is also held to its `requests_per_min` and
-/// `budget_usd` here, and kept to [`LIMITED_KEY_PATHS`]. Without any keys,
-/// rejects any request whose `Host` isn't this machine (see
-/// [`host_allowed`]), so that a web page can't reach the router through DNS
-/// rebinding.
+/// [`Caller`]. A key with limits is also held to its `requests_per_min`,
+/// `budget_usd` and `daily_budget_usd` here, and kept to
+/// [`LIMITED_KEY_PATHS`]. Without any keys, rejects any request whose `Host`
+/// isn't this machine (see [`host_allowed`]), so that a web page can't reach
+/// the router through DNS rebinding.
 async fn authorize(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     if !state.auth.is_enabled() {
         let host = req.headers().get(header::HOST).map(|v| v.to_str().unwrap_or("")).or_else(|| req.uri().host());
@@ -206,6 +207,23 @@ async fn authorize(State(state): State<AppState>, mut req: Request, next: Next) 
             let spent = state.spend.spent(&name);
             if spent >= budget {
                 return ApiError::BudgetSpent { key: name, spent, budget }.into_response();
+            }
+        }
+        // After the total budget: once that's gone, waiting for tomorrow
+        // won't help, and the client should hear so.
+        if let Some(budget) = limits.daily_budget_usd {
+            let now = std::time::SystemTime::now();
+            let today = UtcDay::at(now);
+            let spent = state.spend.spent_on(&name, today);
+            if spent >= budget {
+                return ApiError::DailyBudgetSpent {
+                    key: name,
+                    spent,
+                    budget,
+                    resets_at: today.end_rfc3339(),
+                    retry_after_secs: today.secs_until_end(now),
+                }
+                .into_response();
             }
         }
     }
@@ -879,16 +897,50 @@ enum ApiError {
     BadRequest(String),
     /// The caller's key may not do this (see [`KeyLimits`]).
     Forbidden(String),
-    /// The caller's key has spent its `budget_usd`.
+    /// The caller's key has spent its `budget_usd`: `402`, for good.
     BudgetSpent {
         key: String,
         spent: f64,
         budget: f64,
     },
+    /// The caller's key has spent today's `daily_budget_usd`: `429` until
+    /// `resets_at` (the next 00:00 UTC), which `Retry-After` counts down to.
+    DailyBudgetSpent {
+        key: String,
+        spent: f64,
+        budget: f64,
+        resets_at: String,
+        retry_after_secs: u64,
+    },
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let ApiError::DailyBudgetSpent { key, spent, budget, resets_at, retry_after_secs } = self {
+            let mut response = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": {
+                        "type": "router_error",
+                        "code": "daily_budget_spent",
+                        "message": format!(
+                            "key '{key}' has spent ${spent:.4} of its ${budget:.2} daily budget; \
+                             it resets at {resets_at}"
+                        ),
+                        "resets_at": resets_at,
+                    }
+                })),
+            )
+                .into_response();
+            let headers = response.headers_mut();
+            headers.insert(header::RETRY_AFTER, header::HeaderValue::from(retry_after_secs));
+            // The Anthropic and OpenAI SDKs retry a 429 unless told not to,
+            // and current ones first sleep out the whole Retry-After: here,
+            // until midnight, with the client's request hanging.
+            headers.insert("x-should-retry", header::HeaderValue::from_static("false"));
+            return response;
+        }
+
         if let ApiError::RateLimited { retry_after_secs } = self {
             let mut response = (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -919,6 +971,8 @@ impl IntoResponse for ApiError {
             return (status, Json(body)).into_response();
         }
 
+        // Lets a client tell the router's own 402 from an upstream's.
+        let code = matches!(self, ApiError::BudgetSpent { .. }).then_some("budget_spent");
         let (status, message) = match self {
             ApiError::NoProvider(model) => {
                 (StatusCode::BAD_REQUEST, format!("no provider configured for model '{model}'"))
@@ -936,7 +990,7 @@ impl IntoResponse for ApiError {
                     .to_string(),
             ),
             ApiError::Feedback(status, message) => (status, message),
-            ApiError::RateLimited { .. } => unreachable!("handled above"),
+            ApiError::RateLimited { .. } | ApiError::DailyBudgetSpent { .. } => unreachable!("handled above"),
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             ApiError::BudgetSpent { key, spent, budget } => {
@@ -944,16 +998,11 @@ impl IntoResponse for ApiError {
             }
         };
 
-        (
-            status,
-            Json(json!({
-                "error": {
-                    "type": "router_error",
-                    "message": message,
-                }
-            })),
-        )
-            .into_response()
+        let mut error = json!({"type": "router_error", "message": message});
+        if let Some(code) = code {
+            error["code"] = json!(code);
+        }
+        (status, Json(json!({ "error": error }))).into_response()
     }
 }
 
@@ -3525,9 +3574,64 @@ mod tests {
         let (status, body) = ask(&app, "m", &key, false).await;
         assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
         assert!(body.contains("has spent $4.0000 of its $3.00 budget"), "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["code"], "budget_spent");
         // Another key is unaffected, and its spend is kept too.
         assert_eq!(ask(&app, "m", &[("x-api-key", "secret-FREE")], false).await.0, StatusCode::OK);
         assert!((spend.spent("free") - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn a_key_stops_at_its_daily_budget_until_midnight_utc() {
+        use tower::ServiceExt;
+        // "b" bills $2 a request; a $3 daily budget allows two today, then
+        // 429 until 00:00 UTC.
+        let daily = |env: &str| KeyLimits {
+            env: env.to_string(),
+            providers: vec!["b".to_string()],
+            daily_budget_usd: Some(3.0),
+            ..KeyLimits::default()
+        };
+        let both = KeyLimits { budget_usd: Some(3.0), ..daily("BOTH") };
+        let (app, spend) =
+            three_provider_app(auth_with(&[("lt", daily("LT")), ("old", daily("OLD")), ("both", both)])).await;
+        let key = [("x-api-key", "secret-LT")];
+        assert_eq!(ask(&app, "m", &key, false).await.0, StatusCode::OK);
+        assert_eq!(ask(&app, "m", &key, true).await.0, StatusCode::OK);
+        assert!((spend.spent_on("lt", UtcDay::today()) - 4.0).abs() < 1e-9);
+
+        let before = UtcDay::today();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("x-api-key", "secret-LT")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"model": "m", "max_tokens": 8, "messages": []}).to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let after = UtcDay::today();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = header_value(&response, "retry-after").unwrap().parse().unwrap();
+        assert!((1..=86_400).contains(&retry_after), "{retry_after}");
+        assert_eq!(header_value(&response, "x-should-retry"), Some("false"));
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "daily_budget_spent");
+        let resets_at = body["error"]["resets_at"].as_str().unwrap();
+        assert!([before.end_rfc3339(), after.end_rfc3339()].iter().any(|r| r == resets_at), "{resets_at}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("has spent $4.0000 of its $3.00 daily budget; it resets at"), "{message}");
+
+        // What a key spent yesterday doesn't count today.
+        let yesterday = UtcDay::at(std::time::SystemTime::now() - Duration::from_secs(86_400));
+        spend.add_on("old", 100.0, yesterday);
+        assert_eq!(ask(&app, "m", &[("x-api-key", "secret-OLD")], false).await.0, StatusCode::OK);
+
+        // With its total budget gone as well, the key hears 402: waiting
+        // for tomorrow wouldn't help.
+        let both = [("x-api-key", "secret-BOTH")];
+        assert_eq!(ask(&app, "m", &both, false).await.0, StatusCode::OK);
+        assert_eq!(ask(&app, "m", &both, false).await.0, StatusCode::OK);
+        assert_eq!(ask(&app, "m", &both, false).await.0, StatusCode::PAYMENT_REQUIRED);
     }
 
     #[tokio::test]

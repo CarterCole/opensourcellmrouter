@@ -30,12 +30,12 @@ dashboard = true
 
 # A key per client, named in the request log (name = env var holding its key),
 # or a table that also limits it: requests_per_min, providers (one = pinned),
-# model name prefixes, and a dollar budget kept in key_spend_file — see
-# docs/security.md.
+# model name prefixes, and dollar budgets in total and per UTC day, kept in
+# key_spend_file — see docs/security.md.
 # [server.api_keys]
 # laptop        = "ROUTER_KEY_LAPTOP"
 # claude-code   = { env = "CLAUDE_CODE_KEY", requests_per_min = 60 }
-# livetranslate = { env = "ROUTER_KEY_LT", providers = ["anthropic"], models = ["claude-"], budget_usd = 5.0 }
+# livetranslate = { env = "ROUTER_KEY_LT", providers = ["anthropic"], models = ["claude-"], budget_usd = 5.0, daily_budget_usd = 1.0 }
 # key_spend_file = "key-spend.json"   # under [server]
 
 # Short-lived access tokens from a kith hub, for clients that can't keep a
