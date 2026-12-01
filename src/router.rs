@@ -215,6 +215,8 @@ impl ModelRouter {
     /// with no known models/capabilities, so `discover` rules pass through
     /// and capability checks fall back to the permissive default.
     pub async fn discover_models(&mut self, client: &reqwest::Client) {
+        // applied after the loop, which borrows `self.providers`
+        let mut found: Vec<(String, Vec<String>)> = Vec::new();
         for (name, provider) in &self.providers {
             match provider.list_models(client).await {
                 Ok(infos) if !infos.is_empty() => {
@@ -259,13 +261,16 @@ impl ModelRouter {
                             "pricing_file for provider '{name}' prices model '{missing}', which the provider doesn't report; check the ID or rerun the price scraper"
                         );
                     }
-                    self.available_models.insert(name.clone(), models.into_iter().collect());
+                    found.push((name.clone(), models));
                 }
                 Ok(_) => {}
                 Err(err) => {
                     tracing::warn!("failed to list models for provider '{name}': {err:#}");
                 }
             }
+        }
+        for (name, models) in found {
+            self.set_available(&name, models);
         }
 
         // Fold in config-declared labels (`[model_capabilities]`), e.g.
@@ -279,6 +284,22 @@ impl ModelRouter {
             self.model_capabilities.entry(model.clone()).or_default().extend(extra.iter().cloned());
             tracing::info!("model '{model}' gains config capabilities: {extra:?}");
         }
+    }
+
+    /// Records `models` as what `provider` currently serves, for `discover`
+    /// rules. When a `discover` rule names `provider`, each model is also
+    /// registered with the health tracker, so `GET /health/upstreams` (and the
+    /// dashboard's upstream chips) list it from startup rather than only after
+    /// its first request. Other providers' discovered models aren't
+    /// registered: numes alone reports hundreds that nothing routes to.
+    fn set_available(&mut self, provider: &str, models: Vec<String>) {
+        let routed = self.rules.iter().any(|r| matches!(r, RouterRule::Discover { provider: p } if p == provider));
+        if routed {
+            for model in &models {
+                self.health.track(provider, model);
+            }
+        }
+        self.available_models.insert(provider.to_string(), models.into_iter().collect());
     }
 
     /// Details `provider` reported for `model` during discovery (pricing and
@@ -870,6 +891,45 @@ mod tests {
         let (provider, model) = router.resolve("gpt-4", &[], &[], &[]).unwrap();
         assert_eq!(provider.name, "vision-provider");
         assert_eq!(model, "gpt-4");
+    }
+
+    #[test]
+    fn discovered_models_of_discover_rule_providers_show_in_health() {
+        let config: Config = toml::from_str(
+            r#"
+            [[providers]]
+            name = "local"
+            format = "openai"
+            base_url = "http://localhost:8080/v1"
+
+            [[providers]]
+            name = "remote"
+            format = "openai"
+            base_url = "https://api.example.com/v1"
+
+            [[routers]]
+            type = "discover"
+            provider = "local"
+
+            [[routers]]
+            type = "fallback"
+            "#,
+        )
+        .unwrap();
+        let mut router = ModelRouter::from_config(&config).unwrap();
+        router.set_available("local", vec!["qwen".to_string(), "llama".to_string()]);
+        router.set_available("remote", vec!["gpt-x".to_string()]);
+
+        let listed: HashSet<(String, String)> =
+            router.health().snapshot().into_iter().map(|u| (u.provider, u.model)).collect();
+        assert!(listed.contains(&("local".to_string(), "qwen".to_string())));
+        assert!(listed.contains(&("local".to_string(), "llama".to_string())));
+        // no discover rule routes to "remote": only its provider-wide entry
+        assert!(!listed.contains(&("remote".to_string(), "gpt-x".to_string())));
+        assert!(listed.contains(&("remote".to_string(), crate::health::PROVIDER_WIDE.to_string())));
+        // and discovery still feeds the discover rule
+        let (provider, model) = router.resolve("qwen", &[], &[], &[]).unwrap();
+        assert_eq!((provider.name.as_str(), model.as_str()), ("local", "qwen"));
     }
 
     #[test]

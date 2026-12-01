@@ -73,6 +73,9 @@ probe_timeout_secs  = 5
 - `GET /health/upstreams` (behind the API key): every tracked upstream's
   state, ejection reason, seconds until retry, request/failure counts,
   latency and success rate. `model = "*"` is the provider-wide entry.
+  Tracked from startup: each provider, each `random` candidate, and every
+  model discovered on a provider that a `discover` rule routes to. Any other
+  model appears after its first request.
 - `/dashboard` shows a chip per upstream: green healthy, amber half-open,
   red ejected.
 - OTel metrics (see [telemetry.md](telemetry.md)): `router.upstream.healthy`
