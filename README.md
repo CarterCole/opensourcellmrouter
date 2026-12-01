@@ -284,7 +284,10 @@ OpenAI/Anthropic response body: `X-Router-Request-Tags` (e.g. `vision`),
 `X-Router-Response-Tags` (e.g. `refusal`), `X-Router-Provider` (which
 provider handled it), `X-Router-Model` (the model actually sent), and
 `X-Router-Input-Tokens`/`X-Router-Output-Tokens` (token usage). The same data
-shows up in logs/dashboard. See [`docs/classifiers.md`](docs/classifiers.md#response-classifiers).
+shows up in logs/dashboard. `X-Router-Params-Honored` lists which of
+`temperature`, `top_p`, `seed` and `stop` reached the upstream; see
+[`config.eval.example.toml`](config.eval.example.toml) for a deterministic
+setup for eval runs. See [`docs/classifiers.md`](docs/classifiers.md#response-classifiers).
 
 ---
 

@@ -88,6 +88,20 @@ pub struct ChatRequest {
     pub messages: Vec<Message>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    /// Nucleus-sampling cutoff. Forwarded to every provider format
+    /// (OpenAI/Anthropic `top_p`, Ollama `options.top_p`).
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    /// Sampling seed for reproducible output. Forwarded to OpenAI-format
+    /// providers (`seed`) and Ollama (`options.seed`); Anthropic's API has
+    /// no seed, so it's dropped there (see [`ChatRequest::honored_params`]).
+    #[serde(default)]
+    pub seed: Option<i64>,
+    /// Stop sequences. Inbound OpenAI accepts a string or an array (see
+    /// [`deserialize_stop`]); always forwarded as an array (OpenAI `stop`,
+    /// Anthropic `stop_sequences`, Ollama `options.stop`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop: Vec<String>,
     /// Anthropic-only extended-thinking config (e.g. `{"type": "adaptive"}`),
     /// passed through opaquely. Ignored by OpenAI/Ollama providers, which
     /// have no equivalent.
@@ -132,6 +146,48 @@ pub struct ChatRequest {
     /// [`crate::config::RouterRule::Llm`]. Not forwarded to providers.
     #[serde(default, skip_serializing)]
     pub routes: Vec<RouteChoice>,
+}
+
+impl ChatRequest {
+    /// Names of the sampling params set on this request that the given
+    /// outbound format actually forwards, in a fixed order. Reported to
+    /// clients via the `x-router-params-honored` response header so an eval
+    /// harness can tell whether e.g. its `seed` reached the backend.
+    pub fn honored_params(&self, format: crate::config::ProviderFormat) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.temperature.is_some() {
+            out.push("temperature");
+        }
+        if self.top_p.is_some() {
+            out.push("top_p");
+        }
+        if self.seed.is_some() && format != crate::config::ProviderFormat::Anthropic {
+            out.push("seed");
+        }
+        if !self.stop.is_empty() {
+            out.push("stop");
+        }
+        out
+    }
+}
+
+/// Deserializes an OpenAI-style `stop` field — absent, `null`, a single
+/// string, or an array of strings — into a (possibly empty) list.
+pub fn deserialize_stop<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(s)) => vec![s],
+        Some(OneOrMany::Many(v)) => v,
+    })
 }
 
 /// A classifier's pick of which model should answer a request.
@@ -392,6 +448,9 @@ mod tests {
             messages,
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             thinking: None,
             effort: None,
             task_budget: None,
@@ -437,5 +496,20 @@ mod tests {
         req.tools =
             vec![Tool { name: "get_weather".to_string(), description: None, input_schema: json!({"type": "object"}) }];
         assert_eq!(req.needed_capabilities(), vec!["vision".to_string(), "tools".to_string()]);
+    }
+
+    #[test]
+    fn honored_params_lists_set_params_and_drops_seed_for_anthropic() {
+        use crate::config::ProviderFormat;
+        let mut req = base_request(Vec::new());
+        assert!(req.honored_params(ProviderFormat::OpenAi).is_empty());
+
+        req.temperature = Some(0.0);
+        req.top_p = Some(1.0);
+        req.seed = Some(1);
+        req.stop = vec!["END".to_string()];
+        assert_eq!(req.honored_params(ProviderFormat::OpenAi), vec!["temperature", "top_p", "seed", "stop"]);
+        assert_eq!(req.honored_params(ProviderFormat::Ollama), vec!["temperature", "top_p", "seed", "stop"]);
+        assert_eq!(req.honored_params(ProviderFormat::Anthropic), vec!["temperature", "top_p", "stop"]);
     }
 }

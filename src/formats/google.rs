@@ -99,6 +99,12 @@ pub struct GenerationConfig {
     pub max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stop_sequences: Vec<String>,
     /// `"application/json"` when structured output is requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_mime_type: Option<String>,
@@ -327,6 +333,9 @@ impl From<&ChatRequest> for GeminiRequest {
         let generation_config = GenerationConfig {
             max_output_tokens: req.max_tokens,
             temperature: req.temperature,
+            top_p: req.top_p,
+            seed: req.seed,
+            stop_sequences: req.stop.clone(),
             response_mime_type: has_schema.then(|| "application/json".to_string()),
             response_json_schema: req.output_schema.clone(),
             response_modalities: None,
@@ -632,6 +641,9 @@ mod tests {
             messages,
             max_tokens: Some(256),
             temperature: Some(0.5),
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             thinking: None,
             effort: None,
             task_budget: None,
@@ -656,6 +668,21 @@ mod tests {
         let gc = g.generation_config.unwrap();
         assert_eq!(gc.max_output_tokens, Some(256));
         assert_eq!(gc.temperature, Some(0.5));
+        // unset sampling params stay out of the body
+        let body = serde_json::to_value(GenerationConfig { ..Default::default() }).unwrap();
+        assert_eq!(body, json!({}));
+    }
+
+    #[test]
+    fn passes_top_p_seed_and_stop_through() {
+        let mut r = req(vec![Message::text(Role::User, "hi")]);
+        r.top_p = Some(0.9);
+        r.seed = Some(7);
+        r.stop = vec!["END".to_string()];
+        let body = serde_json::to_value(GeminiRequest::from(&r).generation_config.unwrap()).unwrap();
+        assert_eq!(body["topP"], json!(0.9));
+        assert_eq!(body["seed"], json!(7));
+        assert_eq!(body["stopSequences"], json!(["END"]));
     }
 
     #[test]

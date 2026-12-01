@@ -1187,6 +1187,37 @@ mod tests {
         let (_, model) = router.resolve("gpt-4", &[], &[picked_by("llm"), cev], &[]).unwrap();
         assert_eq!(model, "llama3.2-1b");
     }
+
+    #[test]
+    fn eval_example_config_routes_by_model_prefix_deterministically() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.eval.example.toml")).unwrap();
+        let mut config: Config = toml::from_str(&text).unwrap();
+        assert_eq!(config.server.host, "127.0.0.1");
+        // Keys may be unset in the test environment; the rules are what's
+        // under test here, not key discovery.
+        for p in &mut config.providers {
+            p.api_key_env = None;
+        }
+        let router = ModelRouter::from_config(&config).unwrap();
+
+        for (model, want) in [
+            ("claude-sonnet-5-5", "anthropic"),
+            ("gpt-4o-mini", "openai"),
+            ("o3-mini", "openai"),
+            ("qwen/qwen3-32b", "openrouter"),
+            ("anthropic/claude-sonnet-5-5", "openrouter"),
+            ("qwen2.5:7b", "ollama"),
+            ("llama3.1:8b", "ollama"),
+            ("local-granite", "local-llama"),
+            ("something-unknown", "local-llama"),
+        ] {
+            for _ in 0..5 {
+                let (provider, sent) = router.resolve(model, &[], &[], &[]).unwrap();
+                assert_eq!(provider.name, want, "model {model}");
+                assert_eq!(sent, model, "model {model} must be forwarded unchanged");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -58,6 +58,12 @@ pub struct OllamaOptions {
     /// `num_predict`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_predict: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stop: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,11 +222,19 @@ impl From<&ChatRequest> for OllamaChatRequest {
             messages.extend(ollama_messages_from_canonical(msg));
         }
 
-        let options = if req.temperature.is_some() || req.max_tokens.is_some() {
-            Some(OllamaOptions { temperature: req.temperature, num_predict: req.max_tokens })
-        } else {
-            None
+        let options = OllamaOptions {
+            temperature: req.temperature,
+            num_predict: req.max_tokens,
+            top_p: req.top_p,
+            seed: req.seed,
+            stop: req.stop.clone(),
         };
+        let options = (options.temperature.is_some()
+            || options.num_predict.is_some()
+            || options.top_p.is_some()
+            || options.seed.is_some()
+            || !options.stop.is_empty())
+        .then_some(options);
 
         let tools = req
             .tools
@@ -296,6 +310,9 @@ mod tests {
             messages,
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             thinking: None,
             effort: None,
             task_budget: None,
@@ -496,5 +513,23 @@ mod tests {
         assert_eq!(implicit_capabilities("qwen2.5-coder:latest", ""), vec!["coding".to_string()]);
         assert_eq!(implicit_capabilities("custom-model:latest", "codellama"), vec!["coding".to_string()]);
         assert_eq!(implicit_capabilities("gemma3:latest", "gemma3"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sampling_params_go_under_options() {
+        let mut req = base_request(vec![Message::text(Role::User, "hi")]);
+        req.top_p = Some(0.9);
+        req.seed = Some(42);
+        req.stop = vec!["END".to_string(), "STOP".to_string()];
+        let body = serde_json::to_value(OllamaChatRequest::from(&req)).unwrap();
+        assert_eq!(body["options"], serde_json::json!({"top_p": 0.9, "seed": 42, "stop": ["END", "STOP"]}));
+        assert!(body.get("seed").is_none());
+    }
+
+    #[test]
+    fn options_omitted_when_no_generation_params_set() {
+        let req = base_request(vec![Message::text(Role::User, "hi")]);
+        let body = serde_json::to_value(OllamaChatRequest::from(&req)).unwrap();
+        assert!(body.get("options").is_none());
     }
 }

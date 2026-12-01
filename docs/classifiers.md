@@ -391,9 +391,13 @@ headers from a `DispatchOutcome` (see `dispatch()`):
 | `X-Router-Model` | the model actually sent to that provider | `gpt-4o` |
 | `X-Router-Input-Tokens` | `ChatResponse.usage.input_tokens` | `583` |
 | `X-Router-Output-Tokens` | `ChatResponse.usage.output_tokens` | `42` |
+| `X-Router-Params-Honored` | sampling params set on the request that the provider's format forwarded (`ChatRequest::honored_params`) | `temperature,top_p,seed` |
 
-The two tag headers are comma-separated and omitted entirely when empty; the
-other four are always present once a response exists. The same data is
+The two tag headers and `X-Router-Params-Honored` are comma-separated and
+omitted entirely when empty; the other four are always present once a
+response exists. `X-Router-Params-Honored` is also set on streaming
+responses, and never lists `seed` for an Anthropic provider (the Messages
+API has none). The same data is
 recorded in the request log/dashboard feed: request tags under `tags`,
 response tags and usage nested under `response.tags`/`response.usage`, and
 `provider`/`sent_model` at the top level of each `LogEntry`.

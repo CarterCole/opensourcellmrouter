@@ -164,6 +164,10 @@ pub struct AnthropicMessagesRequest {
     pub messages: Vec<AnthropicMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_sequences: Vec<String>,
     /// Extended-thinking config, e.g. `{"type": "adaptive"}`. Passed through
     /// opaquely — the router doesn't interpret it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -267,6 +271,10 @@ impl From<AnthropicMessagesRequest> for ChatRequest {
             messages,
             max_tokens: Some(req.max_tokens),
             temperature: req.temperature,
+            top_p: req.top_p,
+            // The Messages API has no seed.
+            seed: None,
+            stop: req.stop_sequences,
             thinking: req.thinking,
             effort,
             task_budget,
@@ -325,6 +333,8 @@ impl From<&ChatRequest> for AnthropicMessagesRequest {
             system: req.system.clone(),
             messages,
             temperature: req.temperature,
+            top_p: req.top_p,
+            stop_sequences: req.stop.clone(),
             thinking: req.thinking.clone(),
             output_config,
             tools,
@@ -773,6 +783,8 @@ mod tests {
                 content: AnthropicContent::Text("hi".to_string()),
             }],
             temperature: None,
+            top_p: None,
+            stop_sequences: Vec::new(),
             thinking,
             output_config,
             tools: Vec::new(),
@@ -793,6 +805,9 @@ mod tests {
             messages: vec![Message::text(Role::User, "hi")],
             max_tokens: Some(1024),
             temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             thinking,
             effort: effort.map(str::to_string),
             task_budget,
@@ -925,6 +940,8 @@ mod tests {
                 },
             ],
             temperature: None,
+            top_p: None,
+            stop_sequences: Vec::new(),
             thinking: None,
             output_config: None,
             tools: Vec::new(),
@@ -964,6 +981,8 @@ mod tests {
                 }]),
             }],
             temperature: None,
+            top_p: None,
+            stop_sequences: Vec::new(),
             thinking: None,
             output_config: None,
             tools: Vec::new(),
@@ -1423,5 +1442,42 @@ mod tests {
         assert_eq!(events[2].1["delta"]["type"], "input_json_delta");
         assert_eq!(events[2].1["delta"]["partial_json"], r#"{"city":"nyc"}"#);
         assert_eq!(events[4].1["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn inbound_top_p_and_stop_sequences_parse() {
+        let req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "model": "claude-opus-4-8",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_p": 0.8,
+            "stop_sequences": ["\n\nHuman:"]
+        }))
+        .unwrap();
+        let chat: ChatRequest = req.into();
+        assert_eq!(chat.top_p, Some(0.8));
+        assert_eq!(chat.stop, vec!["\n\nHuman:".to_string()]);
+        assert_eq!(chat.seed, None);
+    }
+
+    #[test]
+    fn outbound_emits_top_p_and_stop_sequences_but_never_seed() {
+        let mut req = chat_request(None, None, None, None);
+        req.top_p = Some(0.8);
+        req.seed = Some(42);
+        req.stop = vec!["END".to_string()];
+        let body = serde_json::to_value(AnthropicMessagesRequest::from(&req)).unwrap();
+        assert_eq!(body["top_p"], json!(0.8));
+        assert_eq!(body["stop_sequences"], json!(["END"]));
+        assert!(body.get("seed").is_none());
+        assert!(body.get("stop").is_none());
+    }
+
+    #[test]
+    fn outbound_omits_unset_sampling_params() {
+        let body = serde_json::to_value(AnthropicMessagesRequest::from(&chat_request(None, None, None, None))).unwrap();
+        let obj = body.as_object().unwrap();
+        assert!(!obj.contains_key("top_p"));
+        assert!(!obj.contains_key("stop_sequences"));
     }
 }

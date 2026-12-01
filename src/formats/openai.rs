@@ -16,7 +16,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::canonical::{
     ChatRequest, ChatResponse, ContentPart, Message, PluginRequest, Role, StopReason, StreamEvent, Tool, ToolCall,
-    Usage,
+    Usage, deserialize_stop,
 };
 
 /// OpenAI message content: either a bare string, or an array of typed
@@ -111,6 +111,14 @@ pub struct OpenAiChatRequest {
     pub max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    /// Inbound: a string or an array (see [`deserialize_stop`]). Outbound:
+    /// always an array.
+    #[serde(default, deserialize_with = "deserialize_stop", skip_serializing_if = "Vec::is_empty")]
+    pub stop: Vec<String>,
     /// Structured-outputs config: `{"type": "json_schema", "json_schema": {...}}`.
     /// See <https://developers.openai.com/api/docs/guides/structured-outputs>.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -363,6 +371,9 @@ impl From<OpenAiChatRequest> for ChatRequest {
             messages,
             max_tokens: req.max_tokens,
             temperature: req.temperature,
+            top_p: req.top_p,
+            seed: req.seed,
+            stop: req.stop,
             thinking: None,
             effort,
             task_budget: None,
@@ -415,6 +426,9 @@ impl From<&ChatRequest> for OpenAiChatRequest {
             messages,
             max_tokens: req.max_tokens,
             temperature: req.temperature,
+            top_p: req.top_p,
+            seed: req.seed,
+            stop: req.stop.clone(),
             response_format,
             tools,
             stream: req.stream,
@@ -739,6 +753,9 @@ mod tests {
             messages: vec![Message::text(Role::User, "hi")],
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             thinking: None,
             effort: None,
             task_budget: None,
@@ -792,6 +809,9 @@ mod tests {
             messages: vec![OpenAiMessage::text("user", "hi")],
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             response_format: Some(ResponseFormat {
                 format_type: "json_schema".to_string(),
                 json_schema: JsonSchemaFormat { name: "contact".to_string(), schema: schema.clone(), strict: true },
@@ -813,6 +833,9 @@ mod tests {
             messages: vec![OpenAiMessage::text("user", "hi")],
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -856,6 +879,9 @@ mod tests {
             }],
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -891,6 +917,9 @@ mod tests {
             }],
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -923,6 +952,9 @@ mod tests {
             }],
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -1047,6 +1079,9 @@ mod tests {
             }],
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -1079,6 +1114,9 @@ mod tests {
             }],
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            seed: None,
+            stop: Vec::new(),
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -1258,5 +1296,57 @@ mod tests {
 
         let done: serde_json::Value = serde_json::from_str(lines[2].trim_start_matches("data: ")).unwrap();
         assert_eq!(done["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn inbound_sampling_params_parse_with_stop_as_string() {
+        let req: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_p": 0.9,
+            "seed": 42,
+            "stop": "\n\n"
+        }))
+        .unwrap();
+        let chat: ChatRequest = req.into();
+        assert_eq!(chat.top_p, Some(0.9));
+        assert_eq!(chat.seed, Some(42));
+        assert_eq!(chat.stop, vec!["\n\n".to_string()]);
+    }
+
+    #[test]
+    fn inbound_stop_accepts_array_and_null() {
+        let req: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "messages": [],
+            "stop": ["END", "STOP"]
+        }))
+        .unwrap();
+        assert_eq!(req.stop, vec!["END".to_string(), "STOP".to_string()]);
+
+        let req: OpenAiChatRequest =
+            serde_json::from_value(json!({"model": "gpt-4o", "messages": [], "stop": null})).unwrap();
+        assert!(req.stop.is_empty());
+    }
+
+    #[test]
+    fn outbound_emits_sampling_params_when_set() {
+        let mut req = chat_request(None);
+        req.top_p = Some(0.5);
+        req.seed = Some(7);
+        req.stop = vec!["END".to_string()];
+        let body = serde_json::to_value(OpenAiChatRequest::from(&req)).unwrap();
+        assert_eq!(body["top_p"], json!(0.5));
+        assert_eq!(body["seed"], json!(7));
+        assert_eq!(body["stop"], json!(["END"]));
+    }
+
+    #[test]
+    fn outbound_omits_unset_sampling_params() {
+        let body = serde_json::to_value(OpenAiChatRequest::from(&chat_request(None))).unwrap();
+        let obj = body.as_object().unwrap();
+        assert!(!obj.contains_key("top_p"));
+        assert!(!obj.contains_key("seed"));
+        assert!(!obj.contains_key("stop"));
     }
 }
