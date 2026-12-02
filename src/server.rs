@@ -77,6 +77,9 @@ pub struct AppState {
     /// Gemini Decisions API passthrough (`[decisions]`). `None` when
     /// disabled, in which case `POST /v1/decisions` returns 404.
     pub decisions: Option<DecisionsProxy>,
+    /// Who may call the router, and the log of every decision — see
+    /// [`crate::compliance`]. Checked in [`authorize`] for every protected route.
+    pub compliance: Arc<crate::compliance::Compliance>,
 }
 
 /// Resolved target for the `POST /v1/decisions` passthrough: the Gemini base
@@ -110,6 +113,9 @@ pub fn build_app(state: AppState, dashboard: bool) -> AxumRouter {
         .route("/v1/audio/transcriptions", post(audio_transcriptions))
         // Gemini Decisions API passthrough; 404s unless `[decisions]` is enabled.
         .route("/v1/decisions", post(decisions))
+        // Typed decisions on a provider whose `/api/show` reports the
+        // `decision` capability (vulcan-llm); 404s when none does.
+        .route("/v1/systemone", post(systemone))
         // Upstream circuit-breaker state (see `crate::health`).
         .route("/health/upstreams", get(upstream_health));
 
@@ -182,6 +188,10 @@ async fn authorize(State(state): State<AppState>, mut req: Request, next: Next) 
         {
             return ApiError::UnknownHost.into_response();
         }
+        let path = req.uri().path().to_string();
+        if let Err(message) = state.compliance.admit(None, &path).await {
+            return ApiError::Forbidden(message.to_string()).into_response();
+        }
         req.extensions_mut().insert(Caller::default());
         return next.run(req).await;
     }
@@ -193,6 +203,13 @@ async fn authorize(State(state): State<AppState>, mut req: Request, next: Next) 
     let Some(name) = state.auth.authenticate(&credential).await else {
         return ApiError::Unauthorized.into_response();
     };
+    // Compliance runs here, not in a plugin: plugins are skipped for streamed
+    // requests, and coding agents always stream. It runs before the key's
+    // limits, so a refused caller doesn't use up its rate limit.
+    let path = req.uri().path().to_string();
+    if let Err(message) = state.compliance.admit(Some(&name), &path).await {
+        return ApiError::Forbidden(message.to_string()).into_response();
+    }
     let limits = state.auth.limits(&name);
     if let Some(limits) = &limits {
         if limits.is_limited() && !LIMITED_KEY_PATHS.contains(&req.uri().path()) {
@@ -837,6 +854,44 @@ async fn decisions(State(state): State<AppState>, body: Bytes) -> Response {
     }
 }
 
+/// Just the optional `model` of a `/v1/systemone` body.
+#[derive(Deserialize)]
+struct OptionalModelField {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// `POST /v1/systemone` — typed decisions in Jev / System One's wire format
+/// (`noul`, `choice` and `score` questions over a `state`), answered by a
+/// provider that advertises the endpoint: its `POST /api/show` reported the
+/// [`crate::router::DECISION_CAPABILITY`] for the body's `model` at startup
+/// discovery. With no `model`, the first such provider answers with the model
+/// it has loaded. The body and the reply pass through unchanged, so a Jev
+/// client pointed at the router works as it would against the provider.
+/// Unlike `POST /v1/decisions` (Gemini, `[decisions]`), there's nothing to
+/// configure: an `ollama`-format provider that has the endpoint is found.
+async fn systemone(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let model = match serde_json::from_slice::<OptionalModelField>(&body) {
+        Ok(m) => m.model,
+        Err(_) => return bad_request("request body must be a JSON object"),
+    };
+    let Some(provider) = state.router.decision_provider(model.as_deref()) else {
+        let message = match &model {
+            Some(m) => format!(
+                "no provider answers decisions with model '{m}' (none reported the \"decision\" capability for it)"
+            ),
+            None => "no provider answers decisions (none reported the \"decision\" capability)".to_string(),
+        };
+        return (StatusCode::NOT_FOUND, Json(json!({"error": {"type": "router_error", "message": message}})))
+            .into_response();
+    };
+    let fwd = forwarded_headers(&headers);
+    match provider.proxy(&state.client, Method::POST, "v1/systemone", Some("application/json"), body, &fwd).await {
+        Ok(r) => proxy_response(r),
+        Err(e) => ApiError::Upstream(e).into_response(),
+    }
+}
+
 /// The `boundary=...` value from a `multipart/form-data` Content-Type.
 fn multipart_boundary(content_type: &str) -> Option<String> {
     content_type
@@ -895,7 +950,8 @@ enum ApiError {
     },
     /// The request is malformed in a way the router itself checks.
     BadRequest(String),
-    /// The caller's key may not do this (see [`KeyLimits`]).
+    /// The caller's key may not do this (see [`KeyLimits`]), or the
+    /// compliance gate refused it (see [`crate::compliance`]).
     Forbidden(String),
     /// The caller's key has spent its `budget_usd`: `402`, for good.
     BudgetSpent {
@@ -2085,6 +2141,15 @@ mod tests {
     /// An app with one OpenAI-format provider at `provider` that lets in
     /// what `auth` accepts, and its dashboard feed.
     fn app_with_auth(provider: &str, auth: Auth) -> (AxumRouter, broadcast::Receiver<Arc<str>>) {
+        app_with_compliance(provider, auth, crate::compliance::Compliance::default())
+    }
+
+    /// [`app_with_auth`] with the compliance gate `compliance` in front of it.
+    fn app_with_compliance(
+        provider: &str,
+        auth: Auth,
+        compliance: crate::compliance::Compliance,
+    ) -> (AxumRouter, broadcast::Receiver<Arc<str>>) {
         let config: Config = toml::from_str(&format!(
             r#"
             [[providers]]
@@ -2115,6 +2180,7 @@ mod tests {
             request_timeout: None,
             failover_attempts: 0,
             decisions: None,
+            compliance: Arc::new(compliance),
         };
         (build_app(state, true), logged)
     }
@@ -2169,6 +2235,46 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(status_for(&router, "localhost:8090", &[]).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn enforce_refuses_unlisted_callers_on_streamed_requests_too() {
+        use crate::compliance::{Compliance, ComplianceConfig, Mode};
+
+        let server: crate::config::ServerConfig = toml::from_str(
+            r#"
+            [api_keys]
+            laptop   = "LAPTOP_KEY"
+            personal = "PERSONAL_KEY"
+            "#,
+        )
+        .unwrap();
+        let auth = Auth::from_config(&server, |var| Some(format!("{var}-secret"))).unwrap();
+        let compliance = Compliance::from_config(
+            &ComplianceConfig { mode: Mode::Enforce, allowed_clients: vec!["laptop".to_string()], log: String::new() },
+            std::path::Path::new("."),
+            |_| Some(true),
+        )
+        .unwrap();
+        let (app, _) = app_with_compliance(&echo_model_provider().await, auth, compliance);
+        let router = serve(app).await;
+
+        assert_eq!(status_for(&router, "router.example", &[("x-api-key", "LAPTOP_KEY-secret")]).await, StatusCode::OK);
+        assert_eq!(
+            status_for(&router, "router.example", &[("x-api-key", "PERSONAL_KEY-secret")]).await,
+            StatusCode::FORBIDDEN
+        );
+
+        // Coding agents stream, and plugins skip streams, so this path is the one that matters.
+        let streamed = reqwest::Client::new()
+            .post(format!("{router}/v1/chat/completions"))
+            .header(header::HOST, "router.example")
+            .header("x-api-key", "PERSONAL_KEY-secret")
+            .json(&json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(streamed.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -2316,6 +2422,7 @@ mod tests {
             request_timeout: None,
             failover_attempts: 2,
             decisions: None,
+            compliance: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
         let client = reqwest::Client::new();
@@ -2402,6 +2509,7 @@ mod tests {
             request_timeout: None,
             failover_attempts: 2,
             decisions: None,
+            compliance: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
         let client = reqwest::Client::new();
@@ -2492,6 +2600,7 @@ mod tests {
             request_timeout: None,
             failover_attempts: 0,
             decisions: None,
+            compliance: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
         let client = reqwest::Client::new();
@@ -2584,6 +2693,7 @@ mod tests {
             request_timeout: None,
             failover_attempts: 0,
             decisions: None,
+            compliance: Arc::default(),
         };
         (serve(build_app(state, false)).await, runtime, logged)
     }
@@ -2725,6 +2835,7 @@ mod tests {
             request_timeout: None,
             failover_attempts: 0,
             decisions: None,
+            compliance: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
 
@@ -2899,6 +3010,7 @@ mod tests {
             request_timeout: None,
             failover_attempts: 0,
             decisions: None,
+            compliance: Arc::default(),
         };
         serve_on_random_port(build_app(state, false)).await
     }
@@ -3233,6 +3345,7 @@ mod tests {
             logging: Default::default(),
             telemetry: Default::default(),
             health: Default::default(),
+            compliance: None,
             providers: vec![ProviderConfig {
                 name: "test".to_string(),
                 format: ProviderFormat::OpenAi,
@@ -3273,6 +3386,7 @@ mod tests {
             request_timeout: None,
             failover_attempts: 0,
             decisions: None,
+            compliance: Arc::default(),
         }
     }
 
@@ -3483,6 +3597,7 @@ mod tests {
             request_timeout: None,
             failover_attempts: 0,
             decisions: None,
+            compliance: Arc::default(),
         };
         (build_app(state, true), spend)
     }
@@ -3696,5 +3811,116 @@ mod tests {
 
         apply_params_header(&mut response, &["top_p", "seed"]);
         assert_eq!(header_value(&response, X_ROUTER_PARAMS_HONORED), Some("top_p,seed"));
+    }
+
+    /// Serves an Ollama-format upstream named `name` that lists `models` in
+    /// `/api/tags`, reports `capabilities` for each in `/api/show`, and
+    /// answers `POST /v1/systemone` with its own name and the body it got.
+    async fn ollama_upstream(
+        name: &'static str,
+        models: &'static [&'static str],
+        capabilities: &'static [&'static str],
+    ) -> String {
+        let tags: Vec<Value> = models.iter().map(|m| json!({"name": m})).collect();
+        serve(
+            AxumRouter::new()
+                .route("/api/tags", get(move || async move { Json(json!({"models": tags})) }))
+                .route("/api/show", post(move || async move { Json(json!({"capabilities": capabilities})) }))
+                .route(
+                    "/v1/systemone",
+                    post(move |body: Bytes| async move {
+                        Json(json!({"answered_by": name, "got": serde_json::from_slice::<Value>(&body).unwrap()}))
+                    }),
+                ),
+        )
+        .await
+    }
+
+    async fn post_systemone(app: &AxumRouter, body: &str) -> (StatusCode, Value) {
+        use tower::ServiceExt;
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/systemone")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn systemone_goes_to_the_provider_that_advertises_decisions() {
+        // Both serve qwen3:8b, but only vulcan has the decision endpoint. The
+        // plain one sorts first, so a lookup by model name alone would pick it.
+        let plain = ollama_upstream("plain", &["qwen3:8b"], &["completion"]).await;
+        let vulcan = ollama_upstream("vulcan", &["qwen3:8b", "kev"], &["completion", "decision"]).await;
+        let config: Config = toml::from_str(&format!(
+            r#"
+            [[providers]]
+            name = "a-plain"
+            format = "ollama"
+            base_url = "{plain}"
+            cost_per_1m_tokens = 0.0
+            quality = 0
+
+            [[providers]]
+            name = "b-vulcan"
+            format = "ollama"
+            base_url = "{vulcan}"
+            cost_per_1m_tokens = 0.0
+            quality = 0
+            "#
+        ))
+        .unwrap();
+        let mut router = ModelRouter::from_config(&config).unwrap();
+        router.discover_models(&reqwest::Client::new()).await;
+        let mut state = test_state();
+        state.router = Arc::new(router);
+        let app = build_app(state, false);
+
+        // The body reaches vulcan unchanged, and its reply comes back.
+        let body = json!({
+            "model": "qwen3:8b",
+            "state": {"ticket": "The app crashes when I tap Log in"},
+            "questions": {"refund": {"type": "noul", "instructions": "Is a refund requested?"}},
+        });
+        let (status, reply) = post_systemone(&app, &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["answered_by"], "vulcan");
+        assert_eq!(reply["got"], body);
+
+        // Without a model, a provider that has the endpoint answers with
+        // whatever it has loaded: the router doesn't pick one for it.
+        let (status, reply) = post_systemone(&app, r#"{"state": "x", "questions": {}}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["answered_by"], "vulcan");
+        assert!(reply["got"].get("model").is_none());
+
+        // A model no decision provider has is a 404, not a guess.
+        let (status, reply) = post_systemone(&app, r#"{"model": "llama3.1:8b", "questions": {}}"#).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(reply["error"]["message"].as_str().unwrap().contains("llama3.1:8b"));
+
+        // Clients see the capability on the model list.
+        use tower::ServiceExt;
+        let request = Request::builder().method("GET").uri("/v1/models").body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let list: Value = serde_json::from_slice(&bytes).unwrap();
+        let kev = list["data"].as_array().unwrap().iter().find(|m| m["id"] == "kev").unwrap();
+        assert!(kev["capabilities"].as_array().unwrap().iter().any(|c| c == "decision"));
+    }
+
+    #[tokio::test]
+    async fn systemone_without_a_decision_provider_is_a_404() {
+        let app = build_app(test_state(), false);
+        let (status, reply) = post_systemone(&app, r#"{"questions": {}}"#).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(reply["error"]["message"].as_str().unwrap().contains("decision"));
+
+        let (status, _) = post_systemone(&app, "not json").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

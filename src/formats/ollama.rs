@@ -131,7 +131,9 @@ pub struct OllamaShowRequest {
 /// Response from `POST /api/show`. `capabilities` is Ollama's own fixed set
 /// (`"completion"`, `"tools"`, `"vision"`, `"embedding"`) — it has no entry
 /// for things like "coding", which `implicit_capabilities` infers separately
-/// from the model name/family instead.
+/// from the model name/family instead. vulcan-llm adds `"decision"` for a
+/// model it answers `POST /v1/systemone` with (see
+/// [`crate::router::DECISION_CAPABILITY`]).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OllamaShowResponse {
     #[serde(default)]

@@ -17,6 +17,9 @@ pub struct Config {
     /// active probes. See [`HealthConfig`] and `docs/health.md`.
     #[serde(default)]
     pub health: HealthConfig,
+    /// Who may call the router, and the log of every decision. Absent means no
+    /// gate at all. See [`crate::compliance`].
+    pub compliance: Option<crate::compliance::ComplianceConfig>,
     pub providers: Vec<ProviderConfig>,
     /// Routing rules, evaluated in order. The first rule that matches for a
     /// given request "wins" and decides the provider; a rule that doesn't

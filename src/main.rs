@@ -1,6 +1,7 @@
 mod auth;
 mod canonical;
 mod classifiers;
+mod compliance;
 mod config;
 mod formats;
 mod health;
@@ -14,7 +15,7 @@ mod spend;
 mod tui;
 mod watch;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
@@ -118,6 +119,22 @@ async fn main() -> anyhow::Result<()> {
     }
     let spend = spend::KeySpend::load(&config.server.key_spend_file)?;
 
+    let enforcing = config.compliance.as_ref().is_some_and(|c| c.mode == compliance::Mode::Enforce);
+    if enforcing && !auth.is_enabled() {
+        anyhow::bail!(
+            "[compliance] mode = \"enforce\" needs authentication: set [server] api_key_env, [server.api_keys] or [server.kith]"
+        );
+    }
+    let compliance = match &config.compliance {
+        Some(section) => {
+            let base_dir = Path::new(&config_path).parent().unwrap_or_else(|| Path::new(""));
+            let gate = compliance::Compliance::from_config(section, base_dir, |name| auth.can_produce(name))?;
+            tracing::info!("compliance mode: {}", gate.mode().as_str());
+            gate
+        }
+        None => compliance::Compliance::disabled(),
+    };
+
     let plugin_registry = Arc::new(plugins::PluginRegistry::from_config(&config));
     let classifier_registry = Arc::new(classifiers::ClassifierRegistry::from_config(&config)?);
     let response_classifier_registry = Arc::new(classifiers::ResponseClassifierRegistry::from_config(&config));
@@ -160,6 +177,7 @@ async fn main() -> anyhow::Result<()> {
             },
             failover_attempts: config.server.failover_attempts,
             decisions,
+            compliance: Arc::new(compliance),
         },
         config.server.dashboard,
     );
