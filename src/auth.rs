@@ -93,6 +93,19 @@ impl Auth {
         !self.keys.is_empty() || self.kith.is_some()
     }
 
+    /// Whether authentication can ever produce the caller name `name`: a key's
+    /// name, or a kith subject. `None` when a kith hub accepts any subject, so
+    /// the name can't be checked here.
+    pub fn can_produce(&self, name: &str) -> Option<bool> {
+        if self.keys.iter().any(|key| key.name == name) {
+            return Some(true);
+        }
+        match &self.kith {
+            None => Some(false),
+            Some(kith) => kith.subjects.as_ref().map(|subjects| subjects.contains(name)),
+        }
+    }
+
     /// One line per kind of credential accepted, for the startup log.
     pub fn describe(&self) -> Vec<String> {
         let mut lines = Vec::new();

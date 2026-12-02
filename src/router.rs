@@ -4,7 +4,7 @@
 //! Each [`RouterRule`] either decides a provider for the request, or
 //! "passes through" so the next rule gets a chance. The first decision wins.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -112,6 +112,11 @@ enum Direction {
 }
 use Direction::{Higher, Lower};
 
+/// The capability an Ollama-format server reports in `POST /api/show` for a
+/// model it can answer typed decisions with, at `POST /v1/systemone` (Jev /
+/// System One wire format). vulcan-llm reports it for every model it serves.
+pub const DECISION_CAPABILITY: &str = "decision";
+
 pub struct ModelRouter {
     providers: HashMap<String, Provider>,
     provider_configs: HashMap<String, ProviderConfig>,
@@ -138,6 +143,12 @@ pub struct ModelRouter {
     config_model_capabilities: HashMap<String, Vec<String>>,
     /// Upstream health, consulted by every rule (see [`crate::health`]).
     health: Arc<HealthRegistry>,
+    /// Models each provider's own `/api/show` says can answer decisions
+    /// ([`DECISION_CAPABILITY`]), keyed by provider. Kept apart from
+    /// [`Self::model_capabilities`], which is keyed by model alone: the same
+    /// model name on a plain Ollama would otherwise borrow the capability from
+    /// a server that has the endpoint. Sorted, so the pick is stable.
+    decision_models: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Upstreams a failover re-route must not land on: whole providers (that
@@ -203,6 +214,7 @@ impl ModelRouter {
             model_capabilities: HashMap::new(),
             model_info,
             config_model_capabilities: config.model_capabilities.clone(),
+            decision_models: BTreeMap::new(),
         })
     }
 
@@ -217,6 +229,7 @@ impl ModelRouter {
     pub async fn discover_models(&mut self, client: &reqwest::Client) {
         // applied after the loop, which borrows `self.providers`
         let mut found: Vec<(String, Vec<String>)> = Vec::new();
+        let mut decision: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (name, provider) in &self.providers {
             match provider.list_models(client).await {
                 Ok(infos) if !infos.is_empty() => {
@@ -243,7 +256,12 @@ impl ModelRouter {
                             .map(|i| i.capabilities.iter().cloned().collect())
                             .unwrap_or_default();
                         match provider.model_capabilities(client, model).await {
-                            Ok(reported) => caps.extend(reported),
+                            Ok(reported) => {
+                                if reported.iter().any(|c| c == DECISION_CAPABILITY) {
+                                    decision.entry(name.clone()).or_default().insert(model.clone());
+                                }
+                                caps.extend(reported);
+                            }
                             Err(err) => {
                                 tracing::warn!(
                                     "failed to fetch capabilities for model '{model}' on provider '{name}': {err:#}"
@@ -272,6 +290,10 @@ impl ModelRouter {
         for (name, models) in found {
             self.set_available(&name, models);
         }
+        for (name, models) in &decision {
+            tracing::info!("provider '{name}' answers decisions (POST /v1/systemone) with {} model(s)", models.len());
+        }
+        self.decision_models = decision;
 
         // Fold in config-declared labels (`[model_capabilities]`), e.g.
         // `"uncensored"`, which no provider reports. Applied last so they
@@ -356,6 +378,18 @@ impl ModelRouter {
         let mut caps: Vec<String> = self.model_capabilities.get(model)?.iter().cloned().collect();
         caps.sort();
         Some(caps)
+    }
+
+    /// The provider to send a decision (`POST /v1/systemone`) to: one whose
+    /// own `/api/show` reported [`DECISION_CAPABILITY`] for `model`, or, with
+    /// no model named, the first provider (by name) that reported it for any
+    /// model, which then answers with whatever model it has loaded. `None`
+    /// when no provider has the endpoint for it.
+    pub fn decision_provider(&self, model: Option<&str>) -> Option<&Provider> {
+        self.decision_models
+            .iter()
+            .find(|(_, models)| model.is_none_or(|m| models.contains(m)))
+            .and_then(|(provider, _)| self.providers.get(provider))
     }
 
     /// Upstream health shared with the server (which records outcomes) and

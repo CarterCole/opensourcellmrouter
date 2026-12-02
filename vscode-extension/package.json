@@ -1,0 +1,74 @@
+{
+  "name": "llm-router-vscode",
+  "displayName": "LLM Router",
+  "description": "Use your self-hosted LLM router (over Tailscale) as a language model provider in VS Code chat.",
+  "version": "0.1.0",
+  "publisher": "cartertech",
+  "license": "MIT",
+  "private": true,
+  "engines": { "vscode": "^1.104.0" },
+  "categories": ["AI", "Chat"],
+  "keywords": ["language-models", "llm", "router", "tailscale", "chat"],
+  "main": "./out/extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "languageModelChatProviders": [
+      {
+        "vendor": "llm-router",
+        "displayName": "LLM Router",
+        "managementCommand": "llmRouter.manage"
+      }
+    ],
+    "commands": [
+      { "command": "llmRouter.manage", "title": "LLM Router: Configure" },
+      { "command": "llmRouter.setApiKey", "title": "LLM Router: Set API Key" },
+      { "command": "llmRouter.clearApiKey", "title": "LLM Router: Clear API Key" },
+      { "command": "llmRouter.checkConnection", "title": "LLM Router: Check Connection" }
+    ],
+    "configuration": {
+      "title": "LLM Router",
+      "properties": {
+        "llmRouter.baseUrl": {
+          "type": "string",
+          "default": "http://gputy:8090",
+          "markdownDescription": "Router address. Over Tailscale use the machine's MagicDNS name or `100.x` address (e.g. `http://gputy:8090`). The router must listen on a reachable interface (`host = \"0.0.0.0\"` or the tailnet IP)."
+        },
+        "llmRouter.models": {
+          "type": "array",
+          "markdownDescription": "Models offered in the chat model picker. `id` is sent as the request `model`, so the router's rules (prefix, tag, cev, fallback...) decide where it really goes. The router has no model-list endpoint, so list them here.",
+          "default": [
+            { "id": "auto", "name": "Router (auto)", "toolCalling": true, "imageInput": false }
+          ],
+          "items": {
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+              "id": { "type": "string" },
+              "name": { "type": "string" },
+              "maxInputTokens": { "type": "number", "default": 128000 },
+              "maxOutputTokens": { "type": "number", "default": 8192 },
+              "toolCalling": { "type": "boolean", "default": true },
+              "imageInput": { "type": "boolean", "default": false }
+            }
+          }
+        },
+        "llmRouter.requestTimeoutMs": {
+          "type": "number",
+          "default": 300000,
+          "description": "Abort a request that has not finished after this many milliseconds."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.104.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^5.6.0"
+  }
+}

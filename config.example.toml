@@ -40,6 +40,16 @@ dashboard = true
 
 # Short-lived access tokens from a kith hub, for clients that can't keep a
 # secret (e.g. micro VMs) — see docs/security.md.
+# Compliance: who may call the router, and a line per decision in `log`.
+# Absent = no gate. "report" never refuses; it records would_block for callers
+# enforce would refuse. "enforce" answers 403 to every caller not in
+# allowed_clients, streamed requests included, and needs authentication above.
+# A relative `log` is relative to this config file. See docs/compliance.md.
+# [compliance]
+# mode            = "report"
+# allowed_clients = ["laptop"]
+# log             = "compliance.jsonl"
+
 # [server.kith]
 # issuer   = "https://hub.example"
 # audience = "api://llm-router"

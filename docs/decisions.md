@@ -60,3 +60,63 @@ curl -X POST http://localhost:8090/v1/decisions \
 ```
 
 Full field reference: <https://aistudio.google.com/docs/decisions-api>.
+
+## Local decision models (`/v1/systemone`)
+
+`POST /v1/systemone` sends a decision to an `ollama`-format provider that
+advertises one, such as vulcan-llm.
+It uses the Jev / System One wire format: `noul`, `choice` and `score` questions
+over a `state` (Gemini's field is `input`). The model never generates text, and
+each answer is a probability.
+
+There's nothing to configure. At startup the router lists each `ollama`
+provider's models (`GET /api/tags`) and asks about each one
+(`POST /api/show`). A model whose `capabilities` include `"decision"` can be
+asked:
+
+```json
+{"capabilities": ["completion", "decision"]}
+```
+
+The request's optional `model` picks the model:
+
+- **With a `model`**: the first provider (by name) that reported `"decision"`
+  for that model answers. A plain Ollama serving the same model name is
+  skipped, because it has no `/v1/systemone`. If no provider reported it, the
+  router answers `404`.
+- **Without a `model`**: the first provider that reported `"decision"` for any
+  model answers with the model it has loaded.
+
+The body and reply pass through unchanged, so a Jev client pointed at the
+router works as it would against the provider. Extras such as `task`,
+`namespace`, `debias` and the reply's `x_cev.decision_id` arrive unchanged too.
+
+```bash
+curl -X POST http://localhost:8090/v1/systemone \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3:8b",
+    "state": {"ticket": "The app crashes when I tap Log in"},
+    "questions": {
+      "team": {"type": "choice", "instructions": "Which team?",
+               "criteria": {"billing": "Payments", "tech": "Bugs and crashes"}},
+      "refund": {"type": "noul", "instructions": "Is a refund requested?"}
+    }
+  }'
+```
+
+`GET /v1/models` lists `"decision"` in each such model's `capabilities`, so a
+client can find out which models can decide before it asks.
+
+Limits:
+
+- Discovery runs once, at startup. A provider that gains the endpoint later is
+  found on the next restart.
+- Only `/v1/systemone` is forwarded. The provider's `/v1/feedback`,
+  `/v1/examples` and decision log (`GET /v1/decisions`, `/v1/tasks`,
+  `/v1/stats`, `/v1/export`) are not reached through the router. On the
+  router, `POST /v1/feedback` corrects the `cev` classifier, and
+  `POST /v1/decisions` is Gemini's.
+- A key with limits (`providers`, `models`, `budget_usd` or `daily_budget_usd`)
+  can't use it, as with the other passthrough endpoints. The compliance gate,
+  when configured, applies as it does to every route.
