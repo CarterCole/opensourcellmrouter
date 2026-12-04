@@ -366,6 +366,7 @@ enabled = true
 | Coding agents (Claude Code, Copilot CLI, Codex) | [`docs/coding-agents.md`](docs/coding-agents.md) |
 | Upstream health, failover, load balancing | [`docs/health.md`](docs/health.md) |
 | Upstream queues, loaded models, model swaps (`llm-upstream-status`) | [`docs/upstream-status.md`](docs/upstream-status.md) |
+| Models as kbm structured data (`/v1/models.jsonld`, `[models]`) | [`docs/models.md`](docs/models.md) |
 | Security (`host`, `api_key_env`) | [`docs/security.md`](docs/security.md) |
 
 ---

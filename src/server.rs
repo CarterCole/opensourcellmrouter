@@ -108,6 +108,8 @@ pub fn build_app(state: AppState, dashboard: bool) -> AxumRouter {
         .route("/v1/responses", post(responses_endpoint))
         .route("/v1/feedback", post(feedback))
         .route("/v1/models", get(list_models))
+        // The same models as structured data in the kbm vocabulary (`crate::kbm`).
+        .route(crate::kbm::PATH, get(list_models_kbm))
         // Non-chat passthrough endpoints (routed by model name, pipeline-bypassing).
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/images", post(images))
@@ -177,7 +179,8 @@ struct Caller {
 /// enforce them, and the model list. The passthrough endpoints (embeddings,
 /// images, audio) would bypass the limits, and the dashboard shows every
 /// client's requests.
-const LIMITED_KEY_PATHS: [&str; 4] = ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/models"];
+const LIMITED_KEY_PATHS: [&str; 5] =
+    ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/models", crate::kbm::PATH];
 
 /// Rejects any request that doesn't present a key or token `state.auth`
 /// accepts, when it has any; otherwise passes the request on with its
@@ -444,6 +447,7 @@ async fn list_models(State(state): State<AppState>) -> Response {
                 "object": "model",
                 "owned_by": provider,
                 "context_length": info.and_then(|i| i.context_length),
+                "family": info.and_then(|i| i.family.clone()),
                 "prompt_cost_per_1m": info.and_then(|i| i.prompt_cost_per_1m),
                 "completion_cost_per_1m": info.and_then(|i| i.completion_cost_per_1m),
                 "input_modalities": info.and_then(|i| i.input_modalities.clone()),
@@ -453,6 +457,15 @@ async fn list_models(State(state): State<AppState>) -> Response {
         })
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
+}
+
+/// The models `GET /v1/models` lists, as JSON-LD in the kbm model vocabulary
+/// (<https://kb.cartercole.net/ns/model>): model id, context window, input
+/// and output modalities, family and capabilities. See `crate::kbm`.
+async fn list_models_kbm(State(state): State<AppState>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    let document =
+        crate::kbm::document(&crate::kbm::describe(&state.router), &crate::kbm::document_iri(&headers, &uri));
+    ([(header::CONTENT_TYPE, "application/ld+json")], Json(document)).into_response()
 }
 
 // ── non-chat passthrough endpoints ─────────────────────────────────────────
@@ -3400,6 +3413,7 @@ mod tests {
             classifiers: Default::default(),
             response_classifiers: Default::default(),
             model_capabilities: Default::default(),
+            models: Default::default(),
             decisions: Default::default(),
         };
         let router = Arc::new(ModelRouter::from_config(&config).unwrap());
@@ -4054,6 +4068,129 @@ mod tests {
         let list: Value = serde_json::from_slice(&bytes).unwrap();
         let kev = list["data"].as_array().unwrap().iter().find(|m| m["id"] == "kev").unwrap();
         assert!(kev["capabilities"].as_array().unwrap().iter().any(|c| c == "decision"));
+    }
+
+    #[tokio::test]
+    async fn models_are_described_in_the_kbm_vocabulary() {
+        // An Ollama whose /api/show reports each model's family, trained
+        // context window and capabilities, as Ollama does.
+        let ollama = serve(
+            AxumRouter::new()
+                .route(
+                    "/api/tags",
+                    get(|| async {
+                        Json(json!({"models": [{"name": "gemma3:4b"}, {"name": "nomic-embed-text:latest"}, {"name": "phi4:14b"}]}))
+                    }),
+                )
+                .route(
+                    "/api/show",
+                    post(|Json(body): Json<Value>| async move {
+                        let (caps, family, arch, ctx) = match body["model"].as_str().unwrap() {
+                            "gemma3:4b" => (json!(["completion", "vision", "tools"]), "gemma3", "gemma3", 131072),
+                            "nomic-embed-text:latest" => (json!(["embedding"]), "nomic-bert", "nomic-bert", 2048),
+                            _ => (json!(["completion"]), "phi3", "phi3", 16384),
+                        };
+                        Json(json!({
+                            "capabilities": caps,
+                            "details": {"family": family},
+                            "model_info": {"general.architecture": arch, format!("{arch}.context_length"): ctx},
+                        }))
+                    }),
+                ),
+        )
+        .await;
+        let config: Config = toml::from_str(&format!(
+            r#"
+            [[providers]]
+            name = "ollama"
+            format = "ollama"
+            base_url = "{ollama}"
+            cost_per_1m_tokens = 0.0
+            quality = 0
+
+            # Config wins over what the provider reported.
+            [models."phi4:14b"]
+            family = "phi"
+            context_window = 32768
+            input_modalities = ["text"]
+            output_modalities = ["text"]
+
+            # Served by nothing, so not listed.
+            [models."ghost"]
+            family = "ghost"
+            "#
+        ))
+        .unwrap();
+        let mut router = ModelRouter::from_config(&config).unwrap();
+        router.discover_models(&reqwest::Client::new()).await;
+        let mut state = test_state();
+        state.router = Arc::new(router);
+        state.allowed_hosts = vec!["router.lan".to_string()];
+        let app = build_app(state, false);
+
+        use tower::ServiceExt;
+        let request = Request::builder()
+            .method("GET")
+            .uri("/v1/models.jsonld")
+            .header("host", "router.lan:8080")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header_value(&response, "content-type"), Some("application/ld+json"));
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["@context"]["kbm"], "https://kb.cartercole.net/ns/model#");
+
+        let base = "http://router.lan:8080/v1/models.jsonld";
+        let graph = doc["@graph"].as_array().unwrap();
+        let ids: Vec<&str> = graph.iter().map(|n| n["@id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            [
+                format!("{base}#family/gemma3"),
+                format!("{base}#family/nomic-bert"),
+                format!("{base}#family/phi"),
+                format!("{base}#model/gemma3:4b"),
+                format!("{base}#model/nomic-embed-text:latest"),
+                format!("{base}#model/phi4:14b"),
+            ]
+        );
+        assert_eq!(
+            graph[3],
+            json!({
+                "@id": format!("{base}#model/gemma3:4b"),
+                "@type": "kbm:Model",
+                "modelId": "gemma3:4b",
+                "contextWindowTokens": 131072,
+                "inputModality": ["kbm:Text", "kbm:Image"],
+                "outputModality": ["kbm:Text"],
+                "inFamily": format!("{base}#family/gemma3"),
+                "hasCapability": ["kbm:ToolUse"],
+            })
+        );
+        assert_eq!(graph[4]["contextWindowTokens"], 2048);
+        assert_eq!(graph[4]["outputModality"], json!([]));
+        assert_eq!(graph[5]["contextWindowTokens"], 32768);
+        assert_eq!(graph[5]["inFamily"], format!("{base}#family/phi"));
+
+        // The OpenAI-shaped list carries the family and context window too.
+        let request = Request::builder().method("GET").uri("/v1/models").body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let list: Value = serde_json::from_slice(&bytes).unwrap();
+        let gemma = list["data"].as_array().unwrap().iter().find(|m| m["id"] == "gemma3:4b").unwrap();
+        assert_eq!(gemma["family"], "gemma3");
+        assert_eq!(gemma["context_length"], 131072);
+        assert_eq!(gemma["input_modalities"], json!(["text", "image"]));
+    }
+
+    #[tokio::test]
+    async fn the_kbm_model_list_needs_the_api_key() {
+        use tower::ServiceExt;
+        let request = || Request::builder().method("GET").uri("/v1/models.jsonld").body(Body::empty()).unwrap();
+        let response = app_with_key("http://127.0.0.1:9", Some("k")).oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

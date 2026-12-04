@@ -5,6 +5,7 @@ mod compliance;
 mod config;
 mod formats;
 mod health;
+mod kbm;
 mod logging;
 mod plugins;
 mod provider;

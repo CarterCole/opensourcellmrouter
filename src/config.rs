@@ -48,10 +48,39 @@ pub struct Config {
     /// routing (`tag` rules and `needed_capabilities` filtering).
     #[serde(default)]
     pub model_capabilities: HashMap<String, Vec<String>>,
+    /// Facts about specific models, keyed by model id (`[models."<id>"]`),
+    /// for `GET /v1/models.jsonld`: family, context window and modalities a
+    /// provider doesn't report, or reports wrong. Each one set here wins over
+    /// what discovery found. See [`ModelFacts`] and `docs/models.md`.
+    #[serde(default)]
+    pub models: HashMap<String, ModelFacts>,
     /// Google Gemini **Decisions API** passthrough (`POST /v1/decisions`).
     /// Disabled by default; see [`DecisionsConfig`].
     #[serde(default)]
     pub decisions: DecisionsConfig,
+}
+
+/// One `[models."<id>"]` entry: what the router says about a model in
+/// `GET /v1/models.jsonld`, over what its provider reported.
+///
+/// ```toml
+/// [models."claude-opus-5-5"]
+/// family = "claude"
+/// context_window = 200000
+/// input_modalities = ["text", "image"]
+/// output_modalities = ["text"]
+/// ```
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelFacts {
+    /// The family (class of models) it belongs to, e.g. `"claude"`.
+    pub family: Option<String>,
+    /// Its context window, in the vendor's tokens.
+    pub context_window: Option<u64>,
+    /// What it accepts.
+    pub input_modalities: Option<Vec<crate::kbm::Modality>>,
+    /// What it produces; empty for an embedding model.
+    pub output_modalities: Option<Vec<crate::kbm::Modality>>,
 }
 
 /// Configuration for the `POST /v1/decisions` endpoint, which forwards a
@@ -911,5 +940,23 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("subject"), "{err}");
+    }
+
+    #[test]
+    fn model_facts_parse_and_reject_typos() {
+        let base = "[[providers]]\nname = \"p\"\nformat = \"ollama\"\nbase_url = \"http://x\"\ncost_per_1m_tokens = 0.0\nquality = 0\n";
+        let config: Config = toml::from_str(&format!(
+            "{base}[models.\"gemma3:4b\"]\nfamily = \"gemma3\"\ncontext_window = 131072\ninput_modalities = [\"text\", \"image\"]\noutput_modalities = []\n"
+        ))
+        .unwrap();
+        let facts = &config.models["gemma3:4b"];
+        assert_eq!(facts.family.as_deref(), Some("gemma3"));
+        assert_eq!(facts.context_window, Some(131072));
+        assert_eq!(facts.input_modalities, Some(vec![crate::kbm::Modality::Text, crate::kbm::Modality::Image]));
+        assert_eq!(facts.output_modalities, Some(vec![]));
+
+        // A modality kbm has no term for, or a misspelt field, stops startup.
+        assert!(toml::from_str::<Config>(&format!("{base}[models.m]\ninput_modalities = [\"images\"]\n")).is_err());
+        assert!(toml::from_str::<Config>(&format!("{base}[models.m]\ncontext_length = 8192\n")).is_err());
     }
 }

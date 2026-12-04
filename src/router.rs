@@ -12,7 +12,7 @@ use rand::seq::SliceRandom;
 use serde::Deserialize;
 
 use crate::canonical::RouteChoice;
-use crate::config::{Config, ProviderConfig, RandomCandidate, RouterRule};
+use crate::config::{Config, ModelFacts, ProviderConfig, RandomCandidate, RouterRule};
 use crate::health::HealthRegistry;
 use crate::provider::{ModelInfo, Provider};
 
@@ -81,6 +81,9 @@ fn merge_model_info(existing: &mut ModelInfo, discovered: ModelInfo) {
     if !discovered.capabilities.is_empty() {
         existing.capabilities = discovered.capabilities;
     }
+    if discovered.family.is_some() {
+        existing.family = discovered.family;
+    }
 }
 
 fn load_pricing_file(path: &str) -> anyhow::Result<Vec<ModelInfo>> {
@@ -97,6 +100,7 @@ fn parse_pricing_json(text: &str) -> anyhow::Result<Vec<ModelInfo>> {
             input_modalities: None,
             output_modalities: None,
             capabilities: Vec::new(),
+            family: None,
             id,
             context_length: None,
             prompt_cost_per_1m: Some(price.prompt),
@@ -141,6 +145,9 @@ pub struct ModelRouter {
     /// of [`Self::discover_models`] so manual labels (e.g. `"uncensored"`) sit
     /// alongside discovered ones.
     config_model_capabilities: HashMap<String, Vec<String>>,
+    /// Facts about models from `[models."<id>"]` config entries, for
+    /// `GET /v1/models.jsonld` (see [`crate::kbm`]).
+    model_facts: HashMap<String, ModelFacts>,
     /// Upstream health, consulted by every rule (see [`crate::health`]).
     health: Arc<HealthRegistry>,
     /// Models each provider's own `/api/show` says can answer decisions
@@ -214,6 +221,7 @@ impl ModelRouter {
             model_capabilities: HashMap::new(),
             model_info,
             config_model_capabilities: config.model_capabilities.clone(),
+            model_facts: config.models.clone(),
             decision_models: BTreeMap::new(),
         })
     }
@@ -221,7 +229,7 @@ impl ModelRouter {
     /// Queries every provider for the models it currently has available
     /// (see [`Provider::list_models`]) and caches the result for
     /// [`RouterRule::Discover`] rules. Also fetches each discovered model's
-    /// capabilities (see [`Provider::model_capabilities`]) for
+    /// capabilities, family and context window (see [`Provider::show_model`]) for
     /// [`Self::resolve`]'s capability filtering. Best-effort throughout: a
     /// provider or model that's unreachable is logged as a warning and left
     /// with no known models/capabilities, so `discover` rules pass through
@@ -255,12 +263,20 @@ impl ModelRouter {
                             .get(&(name.clone(), model.clone()))
                             .map(|i| i.capabilities.iter().cloned().collect())
                             .unwrap_or_default();
-                        match provider.model_capabilities(client, model).await {
-                            Ok(reported) => {
-                                if reported.iter().any(|c| c == DECISION_CAPABILITY) {
+                        match provider.show_model(client, model).await {
+                            Ok(shown) => {
+                                if shown.capabilities.iter().any(|c| c == DECISION_CAPABILITY) {
                                     decision.entry(name.clone()).or_default().insert(model.clone());
                                 }
-                                caps.extend(reported);
+                                if let Some(info) = self.model_info.get_mut(&(name.clone(), model.clone())) {
+                                    info.family = shown.family.or(info.family.take());
+                                    info.context_length = shown.context_length.or(info.context_length);
+                                    if let Some((input, output)) = shown.modalities {
+                                        info.input_modalities.get_or_insert(input);
+                                        info.output_modalities.get_or_insert(output);
+                                    }
+                                }
+                                caps.extend(shown.capabilities);
                             }
                             Err(err) => {
                                 tracing::warn!(
@@ -306,6 +322,18 @@ impl ModelRouter {
             self.model_capabilities.entry(model.clone()).or_default().extend(extra.iter().cloned());
             tracing::info!("model '{model}' gains config capabilities: {extra:?}");
         }
+
+        let served: HashSet<String> = self.known_models().into_iter().map(|(model, _)| model).collect();
+        let mut unserved: Vec<&String> = self.model_facts.keys().filter(|m| !served.contains(*m)).collect();
+        unserved.sort();
+        for model in unserved {
+            tracing::warn!("[models] describes '{model}', which no provider serves; it isn't listed");
+        }
+    }
+
+    /// The `[models."<id>"]` config entry for `model`, if there is one.
+    pub fn configured_facts(&self, model: &str) -> Option<&ModelFacts> {
+        self.model_facts.get(model)
     }
 
     /// Records `models` as what `provider` currently serves, for `discover`
@@ -1264,6 +1292,7 @@ mod per_model_cost_tests {
             input_modalities: None,
             output_modalities: None,
             capabilities: Vec::new(),
+            family: None,
             id: "claude-opus-5-5".into(),
             context_length: None,
             prompt_cost_per_1m: Some(5.0),
@@ -1273,6 +1302,7 @@ mod per_model_cost_tests {
             input_modalities: None,
             output_modalities: None,
             capabilities: Vec::new(),
+            family: None,
             id: "claude-opus-5-5".into(),
             context_length: Some(200_000),
             prompt_cost_per_1m: None,
@@ -1316,6 +1346,7 @@ mod per_model_cost_tests {
             input_modalities: None,
             output_modalities: None,
             capabilities: Vec::new(),
+            family: None,
             id: "openai/gpt-4o".into(),
             context_length: Some(128_000),
             prompt_cost_per_1m: Some(prompt),
@@ -1347,6 +1378,7 @@ mod per_model_cost_tests {
                 input_modalities: None,
                 output_modalities: None,
                 capabilities: Vec::new(),
+                family: None,
                 id: "other/model".into(),
                 context_length: None,
                 prompt_cost_per_1m: None,
@@ -1399,6 +1431,7 @@ mod unreported_priced_models_tests {
                 input_modalities: None,
                 output_modalities: None,
                 capabilities: Vec::new(),
+                family: None,
                 id: model.to_string(),
                 context_length: None,
                 prompt_cost_per_1m: Some(1.0),
@@ -1439,6 +1472,7 @@ mod alias_tests {
                 input_modalities: None,
                 output_modalities: None,
                 capabilities: Vec::new(),
+                family: None,
                 id: "claude-haiku-4-5".into(),
                 context_length: None,
                 prompt_cost_per_1m: Some(1.0),

@@ -304,6 +304,17 @@ candidates = [
   { provider = "xai",         model = "grok-4"                                       },
 ]
 
+# ── model facts ───────────────────────────────────────────────────────────────
+# What GET /v1/models.jsonld (kbm vocabulary, docs/models.md) says about a model,
+# over what its provider reported. Ollama reports family and context window
+# itself; Anthropic and OpenAI don't.
+
+# [models."claude-sonnet-4-6"]
+# family            = "claude"
+# context_window    = 200000
+# input_modalities  = ["text", "image"]
+# output_modalities = ["text"]
+
 # ── plugins ───────────────────────────────────────────────────────────────────
 
 [plugins.response-healing]
