@@ -127,6 +127,9 @@ struct Entry {
     failures: u64,
     latency_ewma_ms: Option<f64>,
     success_ewma: Option<f64>,
+    /// Averages of streamed replies' speed (see [`crate::speed`]).
+    ttft_ewma_ms: Option<f64>,
+    tokens_per_sec_ewma: Option<f64>,
 }
 
 impl Entry {
@@ -166,9 +169,13 @@ impl Entry {
         self.success_ewma = Some(self.success_ewma.map_or(s, |e| e + EWMA_ALPHA * (s - e)));
         if let Some(latency) = latency {
             let ms = latency.as_secs_f64() * 1000.0;
-            self.latency_ewma_ms = Some(self.latency_ewma_ms.map_or(ms, |e| e + EWMA_ALPHA * (ms - e)));
+            self.latency_ewma_ms = Some(ewma(self.latency_ewma_ms, ms));
         }
     }
+}
+
+fn ewma(average: Option<f64>, sample: f64) -> f64 {
+    average.map_or(sample, |e| e + EWMA_ALPHA * (sample - e))
 }
 
 /// One upstream's health, for `GET /health/upstreams` and the metrics.
@@ -187,7 +194,13 @@ pub struct UpstreamStatus {
     pub retry_in_secs: Option<u64>,
     pub requests: u64,
     pub failures: u64,
+    /// For a stream, the time to open it (headers back), not to its first
+    /// token: that's `ttft_ewma_ms`.
     pub latency_ewma_ms: Option<f64>,
+    /// Average time from sending a streamed request to its first token.
+    pub ttft_ewma_ms: Option<f64>,
+    /// Average output tokens per second of streamed replies.
+    pub tokens_per_sec_ewma: Option<f64>,
     pub success_rate: Option<f64>,
     pub last_error: Option<String>,
     /// When the state last changed (Unix ms), if it ever has.
@@ -264,6 +277,21 @@ impl HealthRegistry {
             if m != PROVIDER_WIDE {
                 entry.sample(true, Some(latency));
             }
+        }
+    }
+
+    /// Folds a streamed reply's speed into `(provider, model)`'s averages.
+    pub fn record_speed(&self, provider: &str, model: &str, speed: crate::speed::Speed) {
+        if speed == crate::speed::Speed::default() {
+            return;
+        }
+        let mut entries = self.lock();
+        let entry = entries.entry(key(provider, model)).or_default();
+        if let Some(ms) = speed.ttft_ms {
+            entry.ttft_ewma_ms = Some(ewma(entry.ttft_ewma_ms, ms as f64));
+        }
+        if let Some(rate) = speed.tokens_per_sec {
+            entry.tokens_per_sec_ewma = Some(ewma(entry.tokens_per_sec_ewma, rate));
         }
     }
 
@@ -395,6 +423,8 @@ impl HealthRegistry {
                     requests: e.requests,
                     failures: e.failures,
                     latency_ewma_ms: e.latency_ewma_ms,
+                    ttft_ewma_ms: e.ttft_ewma_ms,
+                    tokens_per_sec_ewma: e.tokens_per_sec_ewma,
                     success_rate: e.success_ewma,
                     last_error: e.last_error.clone(),
                     last_change_ms: (e.last_change_ms > 0).then_some(e.last_change_ms),
@@ -426,7 +456,9 @@ fn record_ejection(provider: &str, model: &str, reason: &'static str) {
 /// Registers the observable gauges that report `registry` on each metrics
 /// export: `router.upstream.healthy` (1 healthy, 0.5 half-open, 0 ejected)
 /// and `router.upstream.latency_ms` (average latency), both by `provider` and
-/// `model`. Call once, after the global meter provider is set.
+/// `model`, plus `router.upstream.ttft_ms` and `router.upstream.tokens_per_sec`
+/// (averages of streamed replies). Call once, after the global meter provider
+/// is set.
 pub fn register_gauges(registry: std::sync::Arc<HealthRegistry>) {
     use opentelemetry::KeyValue;
     let meter = opentelemetry::global::meter("opensourcellmrouter");
@@ -445,13 +477,37 @@ pub fn register_gauges(registry: std::sync::Arc<HealthRegistry>) {
             }
         })
         .build();
+    let r = registry.clone();
     let _ = meter
         .f64_observable_gauge("router.upstream.latency_ms")
         .with_description("Average latency of successful requests (EWMA)")
         .with_callback(move |obs| {
-            for s in registry.snapshot() {
+            for s in r.snapshot() {
                 if let Some(ms) = s.latency_ewma_ms {
                     obs.observe(ms, &[KeyValue::new("provider", s.provider), KeyValue::new("model", s.model)]);
+                }
+            }
+        })
+        .build();
+    let r = registry.clone();
+    let _ = meter
+        .f64_observable_gauge("router.upstream.ttft_ms")
+        .with_description("Average time from sending a streamed request to its first token (EWMA)")
+        .with_callback(move |obs| {
+            for s in r.snapshot() {
+                if let Some(ms) = s.ttft_ewma_ms {
+                    obs.observe(ms, &[KeyValue::new("provider", s.provider), KeyValue::new("model", s.model)]);
+                }
+            }
+        })
+        .build();
+    let _ = meter
+        .f64_observable_gauge("router.upstream.tokens_per_sec")
+        .with_description("Average output tokens per second of streamed replies (EWMA)")
+        .with_callback(move |obs| {
+            for s in registry.snapshot() {
+                if let Some(rate) = s.tokens_per_sec_ewma {
+                    obs.observe(rate, &[KeyValue::new("provider", s.provider), KeyValue::new("model", s.model)]);
                 }
             }
         })

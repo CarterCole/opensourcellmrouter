@@ -165,7 +165,7 @@ At startup, `ModelRouter::discover_models` asks every provider which models it h
 
 | `format` | Request | Needs a key |
 |---|---|---|
-| `ollama` | `GET {base_url}/api/tags` (models Ollama has pulled) | no |
+| `ollama` | `GET {base_url}/api/tags` (models Ollama has pulled), then `POST /api/show` per model (capabilities, family, trained context window) | no |
 | `openai` | `GET {base_url}/models` (OpenRouter also returns context length and pricing) | yes for OpenAI, no for OpenRouter |
 | `anthropic` | `GET {base_url}/models`, paged with `limit`/`after_id` | yes |
 | `google` | `GET {base_url}/models`, paged with `pageToken` (context length; image models flagged `image` output) | yes |

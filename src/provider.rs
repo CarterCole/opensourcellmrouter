@@ -90,6 +90,22 @@ pub struct ModelInfo {
     /// the router's per-model capabilities at discovery, alongside any Ollama
     /// `/api/show` capabilities and config-declared labels.
     pub capabilities: Vec<String>,
+    /// The family the provider says the model belongs to, e.g. `"llama"`.
+    /// Only Ollama-format providers report one (`/api/show`).
+    pub family: Option<String>,
+}
+
+/// What an Ollama-format server's `POST /api/show` says about one model.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShownModel {
+    /// Its capability tags, plus any inferred from its name (see
+    /// [`ollama::implicit_capabilities`]).
+    pub capabilities: Vec<String>,
+    pub family: Option<String>,
+    /// The context window it was trained for, in tokens.
+    pub context_length: Option<u64>,
+    /// Input and output modalities its tags imply (see [`ollama::modalities`]).
+    pub modalities: Option<(Vec<String>, Vec<String>)>,
 }
 
 /// Maps a model's reported `supported_parameters` (and input modalities) to
@@ -137,6 +153,7 @@ pub(crate) fn openai_models_from_json(text: &str) -> anyhow::Result<Vec<ModelInf
                 output_modalities: m.architecture.and_then(|a| a.output_modalities),
                 input_modalities,
                 capabilities,
+                family: None,
                 id: m.id,
             }
         })
@@ -661,6 +678,7 @@ impl Provider {
                         input_modalities: None,
                         output_modalities: None,
                         capabilities: Vec::new(),
+                        family: None,
                         id: m.name,
                         context_length: None,
                         prompt_cost_per_1m: None,
@@ -683,6 +701,7 @@ impl Provider {
                     input_modalities: None,
                     output_modalities: Some(vec!["image".to_string()]),
                     capabilities: Vec::new(),
+                    family: None,
                 })
                 .collect()),
         }
@@ -731,6 +750,7 @@ impl Provider {
                     input_modalities: None,
                     output_modalities: m.is_image_model().then(|| vec!["image".to_string()]),
                     capabilities: Vec::new(),
+                    family: None,
                 });
             }
             match parsed.next_page_token {
@@ -866,6 +886,7 @@ impl Provider {
                 input_modalities: None,
                 output_modalities: None,
                 capabilities: Vec::new(),
+                family: None,
                 id: m.id,
                 context_length: None,
                 prompt_cost_per_1m: None,
@@ -995,14 +1016,15 @@ impl Provider {
         Ok(ProxyResponse { status: status.as_u16(), content_type, body: bytes })
     }
 
-    /// Capabilities `model` reports via `POST /api/show` (e.g. `"vision"`,
-    /// `"tools"`), plus any inferred from its name/family that Ollama
-    /// doesn't explicitly tag (e.g. `"coding"`) — see
-    /// [`ollama::implicit_capabilities`]. Only `ollama`-format providers
-    /// support this; others return an empty list.
-    pub async fn model_capabilities(&self, client: &Client, model: &str) -> anyhow::Result<Vec<String>> {
+    /// What `model` reports via `POST /api/show`: its capabilities (e.g.
+    /// `"vision"`, `"tools"`, plus any inferred from its name/family that
+    /// Ollama doesn't explicitly tag, like `"coding"` — see
+    /// [`ollama::implicit_capabilities`]), family, trained context window and
+    /// the modalities its tags imply. Only `ollama`-format providers support
+    /// this; others return an empty [`ShownModel`].
+    pub async fn show_model(&self, client: &Client, model: &str) -> anyhow::Result<ShownModel> {
         if self.format != ProviderFormat::Ollama {
-            return Ok(Vec::new());
+            return Ok(ShownModel::default());
         }
 
         let url = format!("{}/api/show", self.base_url);
@@ -1014,7 +1036,7 @@ impl Provider {
 
         let resp = rb
             .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "model_capabilities"))
+            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "show_model"))
             .await
             .with_context(|| format!("fetching capabilities for model '{model}' on provider '{}'", self.name))?;
         let status = resp.status();
@@ -1027,9 +1049,14 @@ impl Provider {
             format!("parsing capabilities for model '{model}' from provider '{}': {}", self.name, text)
         })?;
 
-        let mut capabilities = parsed.capabilities;
+        let mut capabilities = parsed.capabilities.clone();
         capabilities.extend(ollama::implicit_capabilities(model, &parsed.details.family));
-        Ok(capabilities)
+        Ok(ShownModel {
+            capabilities,
+            family: parsed.family(),
+            context_length: parsed.context_length(),
+            modalities: ollama::modalities(&parsed.capabilities),
+        })
     }
 
     async fn send_openai(
@@ -1321,6 +1348,7 @@ mod model_list_tests {
                 input_modalities: None,
                 output_modalities: None,
                 capabilities: Vec::new(),
+                family: None,
                 id: "gpt-4o".into(),
                 context_length: None,
                 prompt_cost_per_1m: None,

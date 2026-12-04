@@ -140,12 +140,54 @@ pub struct OllamaShowResponse {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub details: OllamaShowDetails,
+    /// The model file's metadata: `general.architecture` (e.g. `"llama"`)
+    /// and `<architecture>.context_length` are the keys read here.
+    #[serde(default)]
+    pub model_info: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OllamaShowDetails {
     #[serde(default)]
     pub family: String,
+}
+
+impl OllamaShowResponse {
+    /// The context window the model was trained for, in tokens:
+    /// `<architecture>.context_length` from `model_info`. Not the `num_ctx`
+    /// a server runs it with, which is often smaller.
+    pub fn context_length(&self) -> Option<u64> {
+        let arch = self.model_info.get("general.architecture")?.as_str()?;
+        self.model_info.get(&format!("{arch}.context_length"))?.as_u64().filter(|&n| n > 0)
+    }
+
+    /// The model's family (`details.family`, e.g. `"llama"`, `"gemma3"`),
+    /// when the server names one.
+    pub fn family(&self) -> Option<String> {
+        let family = self.details.family.trim();
+        (!family.is_empty()).then(|| family.to_string())
+    }
+}
+
+/// The input and output modalities Ollama's capability tags imply, as
+/// `(input, output)`: a `"completion"` model reads and writes text, an
+/// `"embedding"` model reads text and writes none, `"vision"` adds image
+/// input and `"audio"` audio input. `None` when the tags name neither
+/// completion nor embedding, so there's nothing to go on.
+pub fn modalities(capabilities: &[String]) -> Option<(Vec<String>, Vec<String>)> {
+    let has = |c: &str| capabilities.iter().any(|x| x == c);
+    if !has("completion") && !has("embedding") {
+        return None;
+    }
+    let mut input = vec!["text".to_string()];
+    if has("vision") {
+        input.push("image".to_string());
+    }
+    if has("audio") {
+        input.push("audio".to_string());
+    }
+    let output = if has("completion") { vec!["text".to_string()] } else { Vec::new() };
+    Some((input, output))
 }
 
 /// Capabilities Ollama doesn't explicitly report via `/api/show`, inferred
@@ -507,6 +549,28 @@ mod tests {
         let parsed: OllamaShowResponse = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.capabilities, vec!["completion".to_string(), "vision".to_string()]);
         assert_eq!(parsed.details.family, "gemma3");
+        assert_eq!(parsed.family().as_deref(), Some("gemma3"));
+        assert_eq!(parsed.context_length(), None);
+    }
+
+    #[test]
+    fn context_length_comes_from_the_architecture_key() {
+        let json = r#"{"details":{"family":""},"model_info":{
+            "general.architecture":"gemma3","gemma3.context_length":131072,"llama.context_length":4096}}"#;
+        let parsed: OllamaShowResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.context_length(), Some(131072));
+        assert_eq!(parsed.family(), None);
+    }
+
+    #[test]
+    fn modalities_follow_capability_tags() {
+        let caps = |tags: &[&str]| tags.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let pair = |i: &[&str], o: &[&str]| Some((caps(i), caps(o)));
+        assert_eq!(modalities(&caps(&["completion", "tools"])), pair(&["text"], &["text"]));
+        assert_eq!(modalities(&caps(&["completion", "vision"])), pair(&["text", "image"], &["text"]));
+        assert_eq!(modalities(&caps(&["embedding"])), pair(&["text"], &[]));
+        assert_eq!(modalities(&caps(&["decision"])), None);
+        assert_eq!(modalities(&[]), None);
     }
 
     #[test]

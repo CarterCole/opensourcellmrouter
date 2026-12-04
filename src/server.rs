@@ -34,6 +34,7 @@ use crate::logging::{LogEntry, RequestLogger, RouterEvent};
 use crate::plugins::{Flow, Plugin, PluginContext, PluginRegistry, Stage};
 use crate::provider::{ForwardHeaders, Provider, ProxyResponse};
 use crate::router::ModelRouter;
+use crate::speed::TokenClock;
 use crate::spend::{KeySpend, UtcDay};
 use reqwest::Method;
 
@@ -107,6 +108,8 @@ pub fn build_app(state: AppState, dashboard: bool) -> AxumRouter {
         .route("/v1/responses", post(responses_endpoint))
         .route("/v1/feedback", post(feedback))
         .route("/v1/models", get(list_models))
+        // The same models as structured data in the kbm vocabulary (`crate::kbm`).
+        .route(crate::kbm::PATH, get(list_models_kbm))
         // Non-chat passthrough endpoints (routed by model name, pipeline-bypassing).
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/images", post(images))
@@ -176,7 +179,8 @@ struct Caller {
 /// enforce them, and the model list. The passthrough endpoints (embeddings,
 /// images, audio) would bypass the limits, and the dashboard shows every
 /// client's requests.
-const LIMITED_KEY_PATHS: [&str; 4] = ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/models"];
+const LIMITED_KEY_PATHS: [&str; 5] =
+    ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/models", crate::kbm::PATH];
 
 /// Rejects any request that doesn't present a key or token `state.auth`
 /// accepts, when it has any; otherwise passes the request on with its
@@ -443,6 +447,7 @@ async fn list_models(State(state): State<AppState>) -> Response {
                 "object": "model",
                 "owned_by": provider,
                 "context_length": info.and_then(|i| i.context_length),
+                "family": info.and_then(|i| i.family.clone()),
                 "prompt_cost_per_1m": info.and_then(|i| i.prompt_cost_per_1m),
                 "completion_cost_per_1m": info.and_then(|i| i.completion_cost_per_1m),
                 "input_modalities": info.and_then(|i| i.input_modalities.clone()),
@@ -452,6 +457,15 @@ async fn list_models(State(state): State<AppState>) -> Response {
         })
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
+}
+
+/// The models `GET /v1/models` lists, as JSON-LD in the kbm model vocabulary
+/// (<https://kb.cartercole.net/ns/model>): model id, context window, input
+/// and output modalities, family and capabilities. See `crate::kbm`.
+async fn list_models_kbm(State(state): State<AppState>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    let document =
+        crate::kbm::document(&crate::kbm::describe(&state.router), &crate::kbm::document_iri(&headers, &uri));
+    ([(header::CONTENT_TYPE, "application/ld+json")], Json(document)).into_response()
 }
 
 // ── non-chat passthrough endpoints ─────────────────────────────────────────
@@ -1479,6 +1493,8 @@ async fn dispatch(
                                     error: Some(err.to_string()),
                                     trace_id: current_trace_id(),
                                     usage: None,
+                                    ttft_ms: None,
+                                    tokens_per_sec: None,
                                 },
                             },
                         );
@@ -1526,6 +1542,8 @@ async fn dispatch(
                 error: None,
                 trace_id: current_trace_id(),
                 usage: None,
+                ttft_ms: None,
+                tokens_per_sec: None,
             },
         },
     );
@@ -1721,7 +1739,7 @@ async fn dispatch_stream(
     let route_model = req.model.clone();
     let mut avoid = key_avoid(&state, &caller);
     let mut attempts: u32 = 0;
-    let (chunk_stream, provider_name, sent_model, honored_params) = loop {
+    let (chunk_stream, provider_name, sent_model, honored_params, sent_at) = loop {
         // A forced provider (the client's `x-router-provider`, or its key's
         // single provider) gets the request with its model unchanged.
         let resolved = match &req.forced_provider {
@@ -1768,7 +1786,7 @@ async fn dispatch_stream(
                 // The stream opened: as healthy as a streamed upstream can be
                 // shown to be before its first byte. Latency is time to open.
                 state.router.health().record_success(&provider_name, &sent_model, attempt_started.elapsed());
-                break (s, provider_name, sent_model, honored_params);
+                break (s, provider_name, sent_model, honored_params, attempt_started);
             }
             Err(e) => {
                 record_metrics(&provider_name, &sent_model, &requested_model, started.elapsed(), None, true);
@@ -1793,14 +1811,18 @@ async fn dispatch_stream(
     // Tee the stream's final `Done` usage into a slot the completion task
     // can read — it's the only place token counts exist for a streamed
     // request, and it would otherwise be lost to metrics/logging once
-    // rendered into wire-format bytes.
-    let captured_usage: Arc<std::sync::Mutex<Option<Usage>>> = Arc::new(std::sync::Mutex::new(None));
-    let usage_slot = captured_usage.clone();
+    // rendered into wire-format bytes — and time its tokens as they arrive
+    // (see `crate::speed`).
+    let captured: Arc<std::sync::Mutex<(Option<Usage>, TokenClock)>> = Arc::default();
+    let slot = captured.clone();
     let chunk_stream = chunk_stream.map(move |item| {
-        if let Ok(StreamEvent::Done { usage, .. }) = &item
-            && let Ok(mut slot) = usage_slot.lock()
+        if let Ok(event) = &item
+            && let Ok(mut slot) = slot.lock()
         {
-            *slot = Some(usage.clone());
+            slot.1.note(event, Instant::now());
+            if let StreamEvent::Done { usage, .. } = event {
+                slot.0 = Some(usage.clone());
+            }
         }
         item
     });
@@ -1850,11 +1872,14 @@ async fn dispatch_stream(
             }
 
             let duration = started.elapsed();
-            let usage = captured_usage.lock().ok().and_then(|slot| slot.clone());
+            let (usage, clock) = captured.lock().map(|slot| slot.clone()).unwrap_or_default();
             if let (Some(u), Some(p)) = (&usage, state_clone.router.provider(&provider_name)) {
                 p.limits().note_tokens(&sent_model, u64::from(u.input_tokens) + u64::from(u.output_tokens));
             }
             record_metrics(&provider_name, &sent_model, &requested_model, duration, usage.as_ref(), false);
+            let speed = clock.speed(sent_at, usage.as_ref().map_or(0, |u| u.output_tokens));
+            crate::speed::record_metrics(&provider_name, &sent_model, &requested_model, speed);
+            state_clone.router.health().record_speed(&provider_name, &sent_model, speed);
             broadcast(
                 &state_clone,
                 &RouterEvent::Complete {
@@ -1875,6 +1900,8 @@ async fn dispatch_stream(
                         error: None,
                         trace_id: current_trace_id(),
                         usage,
+                        ttft_ms: speed.ttft_ms,
+                        tokens_per_sec: speed.tokens_per_sec,
                     },
                 },
             );
@@ -3386,6 +3413,7 @@ mod tests {
             classifiers: Default::default(),
             response_classifiers: Default::default(),
             model_capabilities: Default::default(),
+            models: Default::default(),
             decisions: Default::default(),
         };
         let router = Arc::new(ModelRouter::from_config(&config).unwrap());
@@ -3830,6 +3858,94 @@ mod tests {
         }
     }
 
+    /// An OpenAI-format upstream that streams its reply slowly: the first
+    /// token after 300 ms, then ten more 40 ms apart, then usage (11 output
+    /// tokens).
+    async fn slow_streaming_upstream() -> String {
+        serve(AxumRouter::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let chunk = |content: &str| {
+                    let data = json!({"id": "c", "object": "chat.completion.chunk", "model": "m",
+                                      "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}]});
+                    bytes::Bytes::from(format!("data: {data}\n\n"))
+                };
+                let end = json!({"id": "c", "object": "chat.completion.chunk", "model": "m",
+                                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                 "usage": {"prompt_tokens": 5, "completion_tokens": 11, "total_tokens": 16}});
+                let body = async_stream_chunks(vec![
+                    (300, chunk("Hello")),
+                    (40, chunk(" a")),
+                    (40, chunk(" b")),
+                    (40, chunk(" c")),
+                    (40, chunk(" d")),
+                    (40, chunk(" e")),
+                    (40, chunk(" f")),
+                    (40, chunk(" g")),
+                    (40, chunk(" h")),
+                    (40, chunk(" i")),
+                    (40, chunk(" j")),
+                    (0, bytes::Bytes::from(format!("data: {end}\n\ndata: [DONE]\n\n"))),
+                ]);
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            }),
+        ))
+        .await
+    }
+
+    /// A body stream that sends each chunk after waiting its milliseconds.
+    fn async_stream_chunks(
+        chunks: Vec<(u64, bytes::Bytes)>,
+    ) -> impl Stream<Item = Result<bytes::Bytes, Infallible>> + Send + 'static {
+        tokio_stream::iter(chunks).then(|(wait_ms, chunk)| async move {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            Ok(chunk)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_streamed_reply_records_time_to_first_token_and_tokens_per_sec() {
+        use tower::ServiceExt;
+        let upstream = slow_streaming_upstream().await;
+        let (app, mut events) = app_with_auth(&upstream, Auth::none());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(" j"));
+
+        let entry = loop {
+            let line = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["type"] == "complete" {
+                break event; // the log entry is flattened into the event
+            }
+        };
+        // 300 ms to the first token; then 10 tokens over ~400 ms: ~25/s.
+        let ttft = entry["ttft_ms"].as_u64().unwrap();
+        assert!((300..3000).contains(&ttft), "ttft_ms {ttft}");
+        let rate = entry["tokens_per_sec"].as_f64().unwrap();
+        assert!((5.0..=30.0).contains(&rate), "tokens_per_sec {rate}");
+
+        let request = Request::builder().uri("/health/upstreams").body(Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let health: Value = serde_json::from_slice(&bytes).unwrap();
+        let pair = health["upstreams"].as_array().unwrap().iter().find(|u| u["model"] == "m").unwrap().clone();
+        assert_eq!(pair["ttft_ewma_ms"].as_f64(), Some(ttft as f64));
+        assert_eq!(pair["tokens_per_sec_ewma"].as_f64(), Some(rate));
+    }
+
     #[tokio::test]
     async fn dashboard_upstreams_reports_the_poll_interval_and_origins() {
         use tower::ServiceExt;
@@ -3952,6 +4068,129 @@ mod tests {
         let list: Value = serde_json::from_slice(&bytes).unwrap();
         let kev = list["data"].as_array().unwrap().iter().find(|m| m["id"] == "kev").unwrap();
         assert!(kev["capabilities"].as_array().unwrap().iter().any(|c| c == "decision"));
+    }
+
+    #[tokio::test]
+    async fn models_are_described_in_the_kbm_vocabulary() {
+        // An Ollama whose /api/show reports each model's family, trained
+        // context window and capabilities, as Ollama does.
+        let ollama = serve(
+            AxumRouter::new()
+                .route(
+                    "/api/tags",
+                    get(|| async {
+                        Json(json!({"models": [{"name": "gemma3:4b"}, {"name": "nomic-embed-text:latest"}, {"name": "phi4:14b"}]}))
+                    }),
+                )
+                .route(
+                    "/api/show",
+                    post(|Json(body): Json<Value>| async move {
+                        let (caps, family, arch, ctx) = match body["model"].as_str().unwrap() {
+                            "gemma3:4b" => (json!(["completion", "vision", "tools"]), "gemma3", "gemma3", 131072),
+                            "nomic-embed-text:latest" => (json!(["embedding"]), "nomic-bert", "nomic-bert", 2048),
+                            _ => (json!(["completion"]), "phi3", "phi3", 16384),
+                        };
+                        Json(json!({
+                            "capabilities": caps,
+                            "details": {"family": family},
+                            "model_info": {"general.architecture": arch, format!("{arch}.context_length"): ctx},
+                        }))
+                    }),
+                ),
+        )
+        .await;
+        let config: Config = toml::from_str(&format!(
+            r#"
+            [[providers]]
+            name = "ollama"
+            format = "ollama"
+            base_url = "{ollama}"
+            cost_per_1m_tokens = 0.0
+            quality = 0
+
+            # Config wins over what the provider reported.
+            [models."phi4:14b"]
+            family = "phi"
+            context_window = 32768
+            input_modalities = ["text"]
+            output_modalities = ["text"]
+
+            # Served by nothing, so not listed.
+            [models."ghost"]
+            family = "ghost"
+            "#
+        ))
+        .unwrap();
+        let mut router = ModelRouter::from_config(&config).unwrap();
+        router.discover_models(&reqwest::Client::new()).await;
+        let mut state = test_state();
+        state.router = Arc::new(router);
+        state.allowed_hosts = vec!["router.lan".to_string()];
+        let app = build_app(state, false);
+
+        use tower::ServiceExt;
+        let request = Request::builder()
+            .method("GET")
+            .uri("/v1/models.jsonld")
+            .header("host", "router.lan:8080")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header_value(&response, "content-type"), Some("application/ld+json"));
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["@context"]["kbm"], "https://kb.cartercole.net/ns/model#");
+
+        let base = "http://router.lan:8080/v1/models.jsonld";
+        let graph = doc["@graph"].as_array().unwrap();
+        let ids: Vec<&str> = graph.iter().map(|n| n["@id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            [
+                format!("{base}#family/gemma3"),
+                format!("{base}#family/nomic-bert"),
+                format!("{base}#family/phi"),
+                format!("{base}#model/gemma3:4b"),
+                format!("{base}#model/nomic-embed-text:latest"),
+                format!("{base}#model/phi4:14b"),
+            ]
+        );
+        assert_eq!(
+            graph[3],
+            json!({
+                "@id": format!("{base}#model/gemma3:4b"),
+                "@type": "kbm:Model",
+                "modelId": "gemma3:4b",
+                "contextWindowTokens": 131072,
+                "inputModality": ["kbm:Text", "kbm:Image"],
+                "outputModality": ["kbm:Text"],
+                "inFamily": format!("{base}#family/gemma3"),
+                "hasCapability": ["kbm:ToolUse"],
+            })
+        );
+        assert_eq!(graph[4]["contextWindowTokens"], 2048);
+        assert_eq!(graph[4]["outputModality"], json!([]));
+        assert_eq!(graph[5]["contextWindowTokens"], 32768);
+        assert_eq!(graph[5]["inFamily"], format!("{base}#family/phi"));
+
+        // The OpenAI-shaped list carries the family and context window too.
+        let request = Request::builder().method("GET").uri("/v1/models").body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let list: Value = serde_json::from_slice(&bytes).unwrap();
+        let gemma = list["data"].as_array().unwrap().iter().find(|m| m["id"] == "gemma3:4b").unwrap();
+        assert_eq!(gemma["family"], "gemma3");
+        assert_eq!(gemma["context_length"], 131072);
+        assert_eq!(gemma["input_modalities"], json!(["text", "image"]));
+    }
+
+    #[tokio::test]
+    async fn the_kbm_model_list_needs_the_api_key() {
+        use tower::ServiceExt;
+        let request = || Request::builder().method("GET").uri("/v1/models.jsonld").body(Body::empty()).unwrap();
+        let response = app_with_key("http://127.0.0.1:9", Some("k")).oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

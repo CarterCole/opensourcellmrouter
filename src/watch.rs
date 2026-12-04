@@ -113,6 +113,12 @@ fn print_entry(e: &LogEntry) {
 
     let dur_color = if e.error.is_some() { RED } else { DIM };
     header.push_str(&format!("  {dur_color}{}ms{RESET}", e.duration_ms));
+    if let Some(ms) = e.ttft_ms {
+        header.push_str(&format!("  {DIM}first token {ms}ms{RESET}"));
+    }
+    if let Some(rate) = e.tokens_per_sec {
+        header.push_str(&format!("  {DIM}{rate} tok/s{RESET}"));
+    }
 
     println!("{header}");
 

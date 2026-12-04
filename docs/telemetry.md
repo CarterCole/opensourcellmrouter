@@ -35,6 +35,14 @@ over counts as one `error = true` request), tagged with `provider`, `model`
 | `router.tokens.input` | counter | Input tokens (omitted on error) |
 | `router.tokens.output` | counter | Output tokens (omitted on error) |
 
+And once per streamed reply, for its speed (see
+[health.md](health.md#speed)), by `provider`, `model` and `requested_model`:
+
+| Instrument | Type | Meaning |
+|---|---|---|
+| `router.response.ttft_ms` | histogram | Time from sending the request upstream to the first token; buckets 50 ms – 120 s |
+| `router.response.tokens_per_sec` | histogram | Output tokens per second after the first token; buckets 1 – 1000 |
+
 And once per finished request, for how it was classified:
 
 | Instrument | Attributes | Meaning |
@@ -50,6 +58,8 @@ And for upstream health ([health.md](health.md)):
 |---|---|---|
 | `router.upstream.healthy` | gauge: 1 healthy, 0.5 half-open, 0 ejected | `provider`, `model` (`*` = whole provider) |
 | `router.upstream.latency_ms` | gauge: average latency of successful requests | `provider`, `model` |
+| `router.upstream.ttft_ms` | gauge: average time to first token of streamed replies | `provider`, `model` |
+| `router.upstream.tokens_per_sec` | gauge: average tokens per second of streamed replies | `provider`, `model` |
 | `router.upstream.ejections` | counter | `provider`, `model`, `reason` |
 | `router.upstream.probes` | counter | `provider`, `result` (`ok`/`fail`) |
 | `router.ratelimit.used` / `router.ratelimit.limit` | gauge | `provider`, `scope`, `window` |
