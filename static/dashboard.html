@@ -395,6 +395,19 @@ function renderEntry(entry) {
     }
   }
 
+  // A streamed request keeps no response, but its usage and speed: time
+  // from sending it upstream to the first token, and tokens/s after that.
+  const speed = [];
+  if (!entry.response && entry.usage) speed.push(`${entry.usage.input_tokens} in / ${entry.usage.output_tokens} out tokens`);
+  if (entry.ttft_ms != null) speed.push('first token ' + fmtMs(entry.ttft_ms));
+  if (entry.tokens_per_sec != null) speed.push(entry.tokens_per_sec + ' tok/s');
+  if (speed.length) {
+    const line = document.createElement('div');
+    line.className = 'usage';
+    line.textContent = speed.join(' · ');
+    body.appendChild(line);
+  }
+
   el.appendChild(body);
   return el;
 }
@@ -529,6 +542,8 @@ function renderUpstreams(data) {
     if (u.state === 'ejected') bits.push((u.reason || 'ejected') + (u.retry_in_secs != null ? ', retry in ' + u.retry_in_secs + 's' : ''));
     if (u.state === 'half_open') bits.push('trial next');
     if (u.latency_ewma_ms != null) bits.push(Math.round(u.latency_ewma_ms) + 'ms');
+    if (u.ttft_ewma_ms != null) bits.push('first token ' + fmtMs(u.ttft_ewma_ms));
+    if (u.tokens_per_sec_ewma != null) bits.push(Math.round(u.tokens_per_sec_ewma) + ' tok/s');
     if (u.success_rate != null && u.requests) bits.push(Math.round(u.success_rate * 100) + '% ok');
     meta.textContent = bits.join(' · ');
     chip.title = [u.requests + ' requests, ' + u.failures + ' failed, ' + u.ejections + ' ejections', u.last_error || '']

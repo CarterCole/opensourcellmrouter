@@ -72,15 +72,49 @@ probe_timeout_secs  = 5
 
 - `GET /health/upstreams` (behind the API key): every tracked upstream's
   state, ejection reason, seconds until retry, request/failure counts,
-  latency and success rate. `model = "*"` is the provider-wide entry.
+  latency and success rate, and for streamed replies the average time to
+  first token (`ttft_ewma_ms`) and output tokens per second
+  (`tokens_per_sec_ewma`; see [Speed](#speed)). `model = "*"` is the
+  provider-wide entry.
   Tracked from startup: each provider, each `random` candidate, and every
   model discovered on a provider that a `discover` rule routes to. Any other
   model appears after its first request.
 - `/dashboard` shows a chip per upstream: green healthy, amber half-open,
-  red ejected.
+  red ejected, with its latency, time to first token and tokens/s.
 - OTel metrics (see [telemetry.md](telemetry.md)): `router.upstream.healthy`
-  (1 / 0.5 / 0), `router.upstream.latency_ms`,
-  `router.upstream.ejections{reason}`, `router.upstream.probes{result}`.
+  (1 / 0.5 / 0), `router.upstream.latency_ms`, `router.upstream.ttft_ms`,
+  `router.upstream.tokens_per_sec`, `router.upstream.ejections{reason}`,
+  `router.upstream.probes{result}`.
+
+## Speed
+
+Every streamed reply is timed as it passes through the router:
+
+- **Time to first token** (`ttft_ms`): from sending the request upstream to
+  the first token the client sees, text or tool call. It covers everything
+  before generation: connecting, the upstream's queue, loading the model,
+  reading the prompt. A reasoning model's hidden thinking counts too, when
+  the upstream doesn't stream it.
+- **Tokens per second** (`tokens_per_sec`): output tokens after the first,
+  over the time from the first token to the last. It needs at least 100 ms
+  between the first and last token, and the upstream's output token count in
+  the stream. Anthropic, Ollama and Gemini streams carry it. On an
+  OpenAI-format stream the router reads it only from the chunk that ends the
+  reply: vulcan puts it there, but OpenAI's own API sends it in a later chunk,
+  and only when asked, so its streams get a time to first token and no
+  tokens per second.
+
+Non-streamed requests aren't timed: their reply arrives in one piece, so the
+router can't see when generation started. For a stream, `latency_ewma_ms` is
+the time until the upstream answered with headers, which can be long before
+the first token.
+
+Each request's speed is in the request log and dashboard feed (`ttft_ms`,
+`tokens_per_sec`, and `opensourcellmrouter watch` prints them), each
+upstream's running average is in `/health/upstreams`, and the distributions are the
+`router.response.ttft_ms` and `router.response.tokens_per_sec` histograms.
+Routing doesn't use them yet; the `throughput` rule still reads the configured
+`throughput_tokens_per_sec`.
 
 ## Rate limits
 

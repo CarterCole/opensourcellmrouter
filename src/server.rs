@@ -34,6 +34,7 @@ use crate::logging::{LogEntry, RequestLogger, RouterEvent};
 use crate::plugins::{Flow, Plugin, PluginContext, PluginRegistry, Stage};
 use crate::provider::{ForwardHeaders, Provider, ProxyResponse};
 use crate::router::ModelRouter;
+use crate::speed::TokenClock;
 use crate::spend::{KeySpend, UtcDay};
 use reqwest::Method;
 
@@ -1479,6 +1480,8 @@ async fn dispatch(
                                     error: Some(err.to_string()),
                                     trace_id: current_trace_id(),
                                     usage: None,
+                                    ttft_ms: None,
+                                    tokens_per_sec: None,
                                 },
                             },
                         );
@@ -1526,6 +1529,8 @@ async fn dispatch(
                 error: None,
                 trace_id: current_trace_id(),
                 usage: None,
+                ttft_ms: None,
+                tokens_per_sec: None,
             },
         },
     );
@@ -1721,7 +1726,7 @@ async fn dispatch_stream(
     let route_model = req.model.clone();
     let mut avoid = key_avoid(&state, &caller);
     let mut attempts: u32 = 0;
-    let (chunk_stream, provider_name, sent_model, honored_params) = loop {
+    let (chunk_stream, provider_name, sent_model, honored_params, sent_at) = loop {
         // A forced provider (the client's `x-router-provider`, or its key's
         // single provider) gets the request with its model unchanged.
         let resolved = match &req.forced_provider {
@@ -1768,7 +1773,7 @@ async fn dispatch_stream(
                 // The stream opened: as healthy as a streamed upstream can be
                 // shown to be before its first byte. Latency is time to open.
                 state.router.health().record_success(&provider_name, &sent_model, attempt_started.elapsed());
-                break (s, provider_name, sent_model, honored_params);
+                break (s, provider_name, sent_model, honored_params, attempt_started);
             }
             Err(e) => {
                 record_metrics(&provider_name, &sent_model, &requested_model, started.elapsed(), None, true);
@@ -1793,14 +1798,18 @@ async fn dispatch_stream(
     // Tee the stream's final `Done` usage into a slot the completion task
     // can read — it's the only place token counts exist for a streamed
     // request, and it would otherwise be lost to metrics/logging once
-    // rendered into wire-format bytes.
-    let captured_usage: Arc<std::sync::Mutex<Option<Usage>>> = Arc::new(std::sync::Mutex::new(None));
-    let usage_slot = captured_usage.clone();
+    // rendered into wire-format bytes — and time its tokens as they arrive
+    // (see `crate::speed`).
+    let captured: Arc<std::sync::Mutex<(Option<Usage>, TokenClock)>> = Arc::default();
+    let slot = captured.clone();
     let chunk_stream = chunk_stream.map(move |item| {
-        if let Ok(StreamEvent::Done { usage, .. }) = &item
-            && let Ok(mut slot) = usage_slot.lock()
+        if let Ok(event) = &item
+            && let Ok(mut slot) = slot.lock()
         {
-            *slot = Some(usage.clone());
+            slot.1.note(event, Instant::now());
+            if let StreamEvent::Done { usage, .. } = event {
+                slot.0 = Some(usage.clone());
+            }
         }
         item
     });
@@ -1850,11 +1859,14 @@ async fn dispatch_stream(
             }
 
             let duration = started.elapsed();
-            let usage = captured_usage.lock().ok().and_then(|slot| slot.clone());
+            let (usage, clock) = captured.lock().map(|slot| slot.clone()).unwrap_or_default();
             if let (Some(u), Some(p)) = (&usage, state_clone.router.provider(&provider_name)) {
                 p.limits().note_tokens(&sent_model, u64::from(u.input_tokens) + u64::from(u.output_tokens));
             }
             record_metrics(&provider_name, &sent_model, &requested_model, duration, usage.as_ref(), false);
+            let speed = clock.speed(sent_at, usage.as_ref().map_or(0, |u| u.output_tokens));
+            crate::speed::record_metrics(&provider_name, &sent_model, &requested_model, speed);
+            state_clone.router.health().record_speed(&provider_name, &sent_model, speed);
             broadcast(
                 &state_clone,
                 &RouterEvent::Complete {
@@ -1875,6 +1887,8 @@ async fn dispatch_stream(
                         error: None,
                         trace_id: current_trace_id(),
                         usage,
+                        ttft_ms: speed.ttft_ms,
+                        tokens_per_sec: speed.tokens_per_sec,
                     },
                 },
             );
@@ -3828,6 +3842,94 @@ mod tests {
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), expected, "{method} {path} with {key}");
         }
+    }
+
+    /// An OpenAI-format upstream that streams its reply slowly: the first
+    /// token after 300 ms, then ten more 40 ms apart, then usage (11 output
+    /// tokens).
+    async fn slow_streaming_upstream() -> String {
+        serve(AxumRouter::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let chunk = |content: &str| {
+                    let data = json!({"id": "c", "object": "chat.completion.chunk", "model": "m",
+                                      "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}]});
+                    bytes::Bytes::from(format!("data: {data}\n\n"))
+                };
+                let end = json!({"id": "c", "object": "chat.completion.chunk", "model": "m",
+                                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                 "usage": {"prompt_tokens": 5, "completion_tokens": 11, "total_tokens": 16}});
+                let body = async_stream_chunks(vec![
+                    (300, chunk("Hello")),
+                    (40, chunk(" a")),
+                    (40, chunk(" b")),
+                    (40, chunk(" c")),
+                    (40, chunk(" d")),
+                    (40, chunk(" e")),
+                    (40, chunk(" f")),
+                    (40, chunk(" g")),
+                    (40, chunk(" h")),
+                    (40, chunk(" i")),
+                    (40, chunk(" j")),
+                    (0, bytes::Bytes::from(format!("data: {end}\n\ndata: [DONE]\n\n"))),
+                ]);
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            }),
+        ))
+        .await
+    }
+
+    /// A body stream that sends each chunk after waiting its milliseconds.
+    fn async_stream_chunks(
+        chunks: Vec<(u64, bytes::Bytes)>,
+    ) -> impl Stream<Item = Result<bytes::Bytes, Infallible>> + Send + 'static {
+        tokio_stream::iter(chunks).then(|(wait_ms, chunk)| async move {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            Ok(chunk)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_streamed_reply_records_time_to_first_token_and_tokens_per_sec() {
+        use tower::ServiceExt;
+        let upstream = slow_streaming_upstream().await;
+        let (app, mut events) = app_with_auth(&upstream, Auth::none());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(" j"));
+
+        let entry = loop {
+            let line = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["type"] == "complete" {
+                break event; // the log entry is flattened into the event
+            }
+        };
+        // 300 ms to the first token; then 10 tokens over ~400 ms: ~25/s.
+        let ttft = entry["ttft_ms"].as_u64().unwrap();
+        assert!((300..3000).contains(&ttft), "ttft_ms {ttft}");
+        let rate = entry["tokens_per_sec"].as_f64().unwrap();
+        assert!((5.0..=30.0).contains(&rate), "tokens_per_sec {rate}");
+
+        let request = Request::builder().uri("/health/upstreams").body(Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let health: Value = serde_json::from_slice(&bytes).unwrap();
+        let pair = health["upstreams"].as_array().unwrap().iter().find(|u| u["model"] == "m").unwrap().clone();
+        assert_eq!(pair["ttft_ewma_ms"].as_f64(), Some(ttft as f64));
+        assert_eq!(pair["tokens_per_sec_ewma"].as_f64(), Some(rate));
     }
 
     #[tokio::test]

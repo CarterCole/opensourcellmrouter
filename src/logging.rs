@@ -91,6 +91,15 @@ pub struct LogEntry {
     /// `response.usage`) and for streams that ended without reporting usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::canonical::Usage>,
+    /// Streamed requests: milliseconds from sending the request upstream to
+    /// the first token (see [`crate::speed`]). `None` for non-streamed
+    /// requests and streams that sent no token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    /// Streamed requests: output tokens per second after the first token,
+    /// when the upstream reported its token count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_sec: Option<f64>,
 }
 
 impl LogEntry {

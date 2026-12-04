@@ -11,6 +11,7 @@ mod provider;
 mod ratelimit;
 mod router;
 mod server;
+mod speed;
 mod spend;
 mod tui;
 mod upstream_status;
