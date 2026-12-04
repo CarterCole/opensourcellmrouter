@@ -60,6 +60,12 @@ and reflected in the TUI's pending-request list.
 `complete` events are the only ones written to the request log file. Disable
 the dashboard with `dashboard = false` under `[server]` in `config.toml`.
 
+Above the feed, the page shows upstream health and rate limits (from
+`/health/upstreams`, see [health.md](health.md)) and, for upstreams that report
+it, what each is running and queueing, the models it has loaded and the model
+swaps ahead (from `/dashboard/upstreams`, see
+[upstream-status.md](upstream-status.md)).
+
 When the [`cev` classifier](classifiers.md#cev) is enabled, each request
 also shows the models it chose between, with the probability it gave each.
 Clicking one sends it to `POST /v1/feedback` as the model that should have

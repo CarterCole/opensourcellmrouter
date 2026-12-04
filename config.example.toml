@@ -23,6 +23,11 @@ dashboard = true
 # failed (see docs/health.md). Default 2; 0 = fail fast. Streaming requests
 # only fail over before the first byte reaches the client.
 # failover_attempts = 2
+# Seconds between polls of openai/ollama upstreams that report their queue,
+# loaded models and model swaps at /.well-known/llm-upstream-status (vulcan
+# does), shown on /dashboard and as OTel gauges. Found on their own; 0 turns
+# it off. Default 2. See docs/upstream-status.md.
+# upstream_status_secs = 2
 # Set host = "0.0.0.0" to accept connections from other machines (e.g. for
 # launch-coding-agent.sh's remote host:port use). The router won't start
 # that way without a credential — see docs/security.md.

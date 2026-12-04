@@ -341,6 +341,11 @@ pub struct ServerConfig {
     /// already failed). `0` (the default) preserves fail-fast behavior.
     /// Streaming requests only fail over before the first byte is sent.
     pub failover_attempts: u32,
+    /// Seconds between polls of an upstream that serves
+    /// `/.well-known/llm-upstream-status` (its queue, resident model and
+    /// swap schedule — see [`crate::upstream_status`]). `0` turns discovery
+    /// and polling off. Default 2.
+    pub upstream_status_secs: u64,
 }
 
 /// `[server.kith]`: let in callers holding an access token from a
@@ -381,6 +386,7 @@ impl Default for ServerConfig {
             allowed_hosts: Vec::new(),
             request_timeout_secs: 300,
             failover_attempts: 2,
+            upstream_status_secs: 2,
         }
     }
 }

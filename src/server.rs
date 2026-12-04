@@ -80,6 +80,9 @@ pub struct AppState {
     /// Who may call the router, and the log of every decision — see
     /// [`crate::compliance`]. Checked in [`authorize`] for every protected route.
     pub compliance: Arc<crate::compliance::Compliance>,
+    /// What upstreams that serve `llm-upstream-status` last said they were
+    /// doing, for `GET /dashboard/upstreams` — see [`crate::upstream_status`].
+    pub upstream_status: Arc<crate::upstream_status::UpstreamStatus>,
 }
 
 /// Resolved target for the `POST /v1/decisions` passthrough: the Gemini base
@@ -120,8 +123,10 @@ pub fn build_app(state: AppState, dashboard: bool) -> AxumRouter {
         .route("/health/upstreams", get(upstream_health));
 
     if dashboard {
-        protected =
-            protected.route("/dashboard", get(dashboard_page)).route("/dashboard/events", get(dashboard_events));
+        protected = protected
+            .route("/dashboard", get(dashboard_page))
+            .route("/dashboard/events", get(dashboard_events))
+            .route("/dashboard/upstreams", get(dashboard_upstreams));
     }
 
     let protected = protected.route_layer(middleware::from_fn_with_state(state.clone(), authorize));
@@ -931,6 +936,16 @@ async fn dashboard_events(State(state): State<AppState>) -> Sse<impl Stream<Item
         .filter_map(|msg| msg.ok().map(|line| Ok(Event::default().data(&*line))));
 
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+/// Every upstream origin the router asks for `llm-upstream-status`, whether
+/// it serves it, and its last document verbatim (see
+/// `docs/upstream-status.md`).
+async fn dashboard_upstreams(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "interval_secs": state.upstream_status.interval_secs(),
+        "upstreams": state.upstream_status.snapshot(),
+    }))
 }
 
 /// Error type for the request handlers.
@@ -2181,6 +2196,7 @@ mod tests {
             failover_attempts: 0,
             decisions: None,
             compliance: Arc::new(compliance),
+            upstream_status: Arc::default(),
         };
         (build_app(state, true), logged)
     }
@@ -2423,6 +2439,7 @@ mod tests {
             failover_attempts: 2,
             decisions: None,
             compliance: Arc::default(),
+            upstream_status: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
         let client = reqwest::Client::new();
@@ -2510,6 +2527,7 @@ mod tests {
             failover_attempts: 2,
             decisions: None,
             compliance: Arc::default(),
+            upstream_status: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
         let client = reqwest::Client::new();
@@ -2601,6 +2619,7 @@ mod tests {
             failover_attempts: 0,
             decisions: None,
             compliance: Arc::default(),
+            upstream_status: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
         let client = reqwest::Client::new();
@@ -2694,6 +2713,7 @@ mod tests {
             failover_attempts: 0,
             decisions: None,
             compliance: Arc::default(),
+            upstream_status: Arc::default(),
         };
         (serve(build_app(state, false)).await, runtime, logged)
     }
@@ -2836,6 +2856,7 @@ mod tests {
             failover_attempts: 0,
             decisions: None,
             compliance: Arc::default(),
+            upstream_status: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
 
@@ -3011,6 +3032,7 @@ mod tests {
             failover_attempts: 0,
             decisions: None,
             compliance: Arc::default(),
+            upstream_status: Arc::default(),
         };
         serve_on_random_port(build_app(state, false)).await
     }
@@ -3387,6 +3409,7 @@ mod tests {
             failover_attempts: 0,
             decisions: None,
             compliance: Arc::default(),
+            upstream_status: Arc::default(),
         }
     }
 
@@ -3598,6 +3621,7 @@ mod tests {
             failover_attempts: 0,
             decisions: None,
             compliance: Arc::default(),
+            upstream_status: Arc::default(),
         };
         (build_app(state, true), spend)
     }
@@ -3790,6 +3814,9 @@ mod tests {
             ("GET", "/dashboard", "secret-LT", StatusCode::FORBIDDEN),
             ("GET", "/v1/models", "secret-LT", StatusCode::OK),
             ("GET", "/dashboard", "secret-FREE", StatusCode::OK),
+            ("GET", "/dashboard/upstreams", "secret-LT", StatusCode::FORBIDDEN),
+            ("GET", "/dashboard/upstreams", "secret-FREE", StatusCode::OK),
+            ("GET", "/dashboard/upstreams", "wrong", StatusCode::UNAUTHORIZED),
         ] {
             let request = Request::builder()
                 .method(method)
@@ -3801,6 +3828,20 @@ mod tests {
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), expected, "{method} {path} with {key}");
         }
+    }
+
+    #[tokio::test]
+    async fn dashboard_upstreams_reports_the_poll_interval_and_origins() {
+        use tower::ServiceExt;
+        let request = || Request::builder().uri("/dashboard/upstreams").body(Body::empty()).unwrap();
+        let response = app_with_key("http://127.0.0.1:9", None).oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({"interval_secs": 0, "upstreams": []}));
+
+        let response = app_with_key("http://127.0.0.1:9", Some("k")).oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]

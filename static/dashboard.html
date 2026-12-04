@@ -160,6 +160,34 @@
   #ratelimits { padding: 0 1rem 0.6rem; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; font-size: 0.75rem; }
   #ratelimits:empty { display: none; }
   #ratelimits .label { color: var(--muted); }
+  #upstream-status { padding: 0.6rem 1rem; border-bottom: 1px solid var(--border); display: grid; gap: 0.5rem; font-size: 0.75rem; }
+  #upstream-status:empty { display: none; }
+  .us {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel);
+    padding: 0.5rem 0.7rem;
+    display: grid;
+    gap: 0.3rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .us.stale { border-color: #6b5a2d; }
+  .us .head { display: flex; gap: 0.5rem; align-items: baseline; flex-wrap: wrap; }
+  .us .server { font-weight: 600; color: var(--accent); }
+  .us .err { color: #f0c060; }
+  .us .row { display: flex; gap: 0.35rem; flex-wrap: wrap; align-items: baseline; }
+  .us .row > .k:first-child { min-width: 5.5rem; }
+  .k, .us .meta, .us .none, .silent { color: var(--muted); }
+  .job {
+    display: inline-flex;
+    gap: 0.35rem;
+    align-items: baseline;
+    padding: 0.1rem 0.45rem;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+  }
+  .job.running, .job.resident { border-color: #2d4a36; }
+  .job.loading, .job.swap { border-color: #6b5a2d; }
 </style>
 </head>
 <body>
@@ -170,6 +198,7 @@
 </header>
 <section id="upstreams" aria-label="Upstream health"><span class="label">upstreams: loading…</span></section>
 <section id="ratelimits" aria-label="Rate limits"></section>
+<section id="upstream-status" aria-label="Upstream status"></section>
 <main id="entries"></main>
 <script>
 const MAX_ENTRIES = 200;
@@ -567,8 +596,147 @@ async function pollUpstreams() {
   } catch {}
 }
 
+// Upstream status (GET /dashboard/upstreams, docs/upstream-status.md): what
+// each server that serves llm-upstream-status says it is doing — the
+// requests it runs and queues, the models it has loaded, the model swaps its
+// queue will cause. Every string here comes from the upstream: text only,
+// never markup. Ages are by the upstream's own clock (its time_ms).
+const upstreamStatusEl = document.getElementById('upstream-status');
+
+const str = v => (typeof v === 'string' ? v : '');
+const num = v => (typeof v === 'number' && isFinite(v) ? v : null);
+const list = v => (Array.isArray(v) ? v : []);
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = String(text);
+  return e;
+}
+
+function fmtMs(ms) {
+  if (ms == null) return '';
+  if (ms < 1000) return Math.max(0, Math.round(ms)) + 'ms';
+  if (ms < 60000) return (ms / 1000).toFixed(1) + 's';
+  return Math.round(ms / 60000) + 'm';
+}
+
+function fmtBytes(n) {
+  if (n == null) return '';
+  return n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : Math.round(n / 1e6) + ' MB';
+}
+
+function statusRow(label, items, empty) {
+  const row = el('div', 'row');
+  row.append(el('span', 'k', label));
+  if (items.length) row.append(...items);
+  else row.append(el('span', 'none', empty));
+  return row;
+}
+
+function jobChip(job, now) {
+  const state = str(job.state);
+  const chip = el('span', 'job ' + (['running', 'loading', 'waiting'].includes(state) ? state : ''));
+  chip.append(el('span', 'k', str(job.id)), el('span', null, [str(job.kind), str(job.model)].filter(Boolean).join(' ')));
+  const since = num(state === 'running' ? job.started_ms : job.queued_ms);
+  if (now != null && since != null) chip.append(el('span', 'k', fmtMs(now - since)));
+  if (state === 'loading') chip.append(el('span', 'k', 'loading model'));
+  chip.title = [str(job.endpoint), state].filter(Boolean).join(' · ');
+  return chip;
+}
+
+function statusCard(u) {
+  const s = u.status;
+  const now = num(s.time_ms);
+  const server = s.server || {};
+  const models = s.models || {};
+  const queue = s.queue || {};
+  const card = el('div', 'us' + (u.error ? ' stale' : ''));
+
+  const head = el('div', 'head');
+  head.append(
+    el('span', 'server', [str(server.name), str(server.version)].filter(Boolean).join(' ') || u.origin),
+    el('span', 'meta', u.origin + ' · ' + u.providers.join(', ')),
+  );
+  if (u.error) head.append(el('span', 'err', 'last poll failed: ' + u.error));
+  card.append(head);
+
+  const loaded = list(models.resident).map(m => {
+    const size = num(m.vram_bytes) ?? num(m.size_bytes);
+    const chip = el('span', 'job resident', str(m.name));
+    if (size != null) chip.append(el('span', 'k', fmtBytes(size)));
+    const at = num(m.loaded_ms);
+    if (now != null && at != null) chip.title = 'loaded ' + fmtMs(now - at) + ' ago';
+    return chip;
+  });
+  if (models.loading && typeof models.loading === 'object') {
+    const chip = el('span', 'job loading', 'loading ' + str(models.loading.name));
+    const since = num(models.loading.since_ms);
+    if (now != null && since != null) chip.append(el('span', 'k', fmtMs(now - since)));
+    loaded.push(chip);
+  }
+  card.append(statusRow('models', loaded, 'none loaded'));
+
+  const running = list(queue.running);
+  const concurrency = num(queue.concurrency);
+  card.append(statusRow('running' + (concurrency ? ' ' + running.length + '/' + concurrency : ''),
+    running.map(j => jobChip(j, now)), 'idle'));
+  const waiting = list(queue.waiting);
+  card.append(statusRow('waiting' + (waiting.length ? ' ' + waiting.length : ''), waiting.map(j => jobChip(j, now)), 'none'));
+
+  const swaps = list(models.schedule).map(x => {
+    const chip = el('span', 'job swap', '→ ' + str(x.model));
+    const bits = [];
+    if (str(x.for_request)) bits.push('for ' + x.for_request);
+    const before = num(x.requests_before);
+    if (before != null) bits.push('after ' + before + ' request' + (before === 1 ? '' : 's'));
+    const load = num(x.load_ms);
+    if (load != null) bits.push('~' + fmtMs(load) + ' load');
+    if (bits.length) chip.append(el('span', 'k', bits.join(', ')));
+    return chip;
+  });
+  card.append(statusRow('swaps', swaps, 'none planned'));
+
+  const available = list(models.available).map(m => str(m.name)).filter(Boolean);
+  if (available.length) card.title = 'can load: ' + available.join(', ');
+  return card;
+}
+
+function renderUpstreamStatus(data) {
+  const ups = list(data.upstreams);
+  const cards = ups.filter(u => u.status && typeof u.status === 'object').map(statusCard);
+  const silent = ups.filter(u => !u.status);
+  const parts = [...cards];
+  if (silent.length) {
+    const line = el('div', 'silent', 'no upstream status from: ' +
+      silent.map(u => u.origin + ' (' + u.providers.join(', ') + ')').join(' · '));
+    line.title = silent.map(u => u.origin + ': ' + (u.error || 'not asked yet')).join('\n');
+    parts.push(line);
+  }
+  upstreamStatusEl.replaceChildren(...parts);
+}
+
+async function pollUpstreamStatus() {
+  let next = 10000;
+  try {
+    const resp = await fetch('/dashboard/upstreams' + location.search);
+    if (resp.ok) {
+      const data = await resp.json();
+      if (!data.interval_secs) {
+        // [server] upstream_status_secs = 0: nothing is polled.
+        upstreamStatusEl.replaceChildren();
+        return;
+      }
+      renderUpstreamStatus(data);
+      next = Math.max(1, data.interval_secs) * 1000;
+    }
+  } catch {}
+  setTimeout(pollUpstreamStatus, next);
+}
+
 pollUpstreams();
 setInterval(pollUpstreams, 5000);
+pollUpstreamStatus();
 connect();
 </script>
 </body>

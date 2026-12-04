@@ -56,6 +56,18 @@ And for upstream health ([health.md](health.md)):
 | `router.ratelimit.remaining` | gauge: as the upstream reported | `provider`, `scope`, `kind` |
 | `router.ratelimit.blocked` | gauge: 1 while held off | `provider`, `scope` |
 
+And from upstreams that report their own queue and models
+([upstream-status.md](upstream-status.md)), all gauges:
+
+| Instrument | Attributes | Meaning |
+|---|---|---|
+| `router.upstream.status.supported` | `origin` | 1 while the origin serves `llm-upstream-status`, else 0 |
+| `router.upstream.queue.running` / `.waiting` | `origin`, `server` | Requests the upstream is running / has queued |
+| `router.upstream.queue.oldest_wait_ms` | `origin`, `server` | How long the oldest queued request has waited (0: none) |
+| `router.upstream.models.scheduled_loads` | `origin`, `server` | Model loads the upstream's queue will cause |
+| `router.upstream.models.resident` | `origin`, `server`, `model` | 1 per model the upstream has loaded |
+| `router.upstream.models.loading` | `origin`, `server`, `model` | 1 while the upstream loads this model |
+
 ## What gets logged
 
 The existing `tracing::info!`/`warn!` call sites throughout the router (e.g.
