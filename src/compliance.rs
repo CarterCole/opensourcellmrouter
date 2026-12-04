@@ -139,11 +139,7 @@ impl Compliance {
                 ),
             }
         }
-        let log = if config.log.is_empty() {
-            None
-        } else {
-            Some(Mutex::new(open_log(&base_dir.join(&config.log))?))
-        };
+        let log = if config.log.is_empty() { None } else { Some(Mutex::new(open_log(&base_dir.join(&config.log))?)) };
         Ok(Self { enabled: true, mode: config.mode, allowed: config.allowed_clients.clone(), log })
     }
 
@@ -221,10 +217,7 @@ fn open_log(path: &Path) -> anyhow::Result<std::fs::File> {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -319,8 +312,9 @@ mod tests {
     #[tokio::test]
     async fn a_relative_log_is_opened_in_the_config_directory_at_startup() {
         let dir = scratch_dir("relative");
-        let gate = Compliance::from_config(&config(Mode::Report, &["laptop"], "compliance.jsonl"), &dir, |_| Some(true))
-            .unwrap();
+        let gate =
+            Compliance::from_config(&config(Mode::Report, &["laptop"], "compliance.jsonl"), &dir, |_| Some(true))
+                .unwrap();
         assert!(dir.join("compliance.jsonl").exists(), "the log should exist before any request");
         gate.admit(Some("laptop"), "/v1/messages").await.unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("compliance.jsonl")).unwrap().lines().count(), 1);
@@ -339,8 +333,8 @@ mod tests {
     fn a_new_log_is_readable_by_its_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch_dir("private");
-        let _gate = Compliance::from_config(&config(Mode::Report, &[], "compliance.jsonl"), &dir, |_| Some(true))
-            .unwrap();
+        let _gate =
+            Compliance::from_config(&config(Mode::Report, &[], "compliance.jsonl"), &dir, |_| Some(true)).unwrap();
         let mode = std::fs::metadata(dir.join("compliance.jsonl")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
@@ -382,7 +376,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let decisions: Vec<String> = text
             .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["decision"].as_str().unwrap().to_string())
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["decision"].as_str().unwrap().to_string()
+            })
             .collect();
         assert_eq!(decisions, ["allowed", "blocked", "blocked"]);
     }
