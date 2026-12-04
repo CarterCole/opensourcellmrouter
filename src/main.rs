@@ -13,6 +13,7 @@ mod router;
 mod server;
 mod spend;
 mod tui;
+mod upstream_status;
 mod watch;
 
 use std::path::{Path, PathBuf};
@@ -91,6 +92,16 @@ async fn main() -> anyhow::Result<()> {
     health::register_gauges(model_router.health().clone());
     ratelimit::register_gauges(model_router.clone());
     spawn_probes(model_router.clone(), client.clone());
+    let upstream_status = Arc::new(upstream_status::UpstreamStatus::new(
+        config
+            .providers
+            .iter()
+            .filter(|p| model_router.provider(&p.name).is_some())
+            .map(|p| (p.name.as_str(), p.format, p.base_url.as_str())),
+        config.server.upstream_status_secs,
+    ));
+    upstream_status::register_gauges(upstream_status.clone(), &opentelemetry::global::meter("opensourcellmrouter"));
+    upstream_status.spawn(client.clone());
 
     let logger = if config.logging.enabled {
         Some(Arc::new(
@@ -178,6 +189,7 @@ async fn main() -> anyhow::Result<()> {
             failover_attempts: config.server.failover_attempts,
             decisions,
             compliance: Arc::new(compliance),
+            upstream_status,
         },
         config.server.dashboard,
     );

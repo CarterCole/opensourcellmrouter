@@ -96,3 +96,5 @@ cev-model = { version = "0.2.1", optional = true, features = ["metal", "accelera
 cev-rs = { version = "0.2.1", features = ["local"] }
 cev-runtime = "0.2.1"
 tower = { version = "0.5", features = ["util"] }
+# Reading gauges back in tests (InMemoryMetricExporter).
+opentelemetry_sdk = { version = "0.32", features = ["testing"] }
