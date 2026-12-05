@@ -8,6 +8,7 @@ mod health;
 mod kbm;
 mod logging;
 mod plugins;
+mod propagation;
 mod provider;
 mod ratelimit;
 mod router;
@@ -108,7 +109,8 @@ async fn main() -> anyhow::Result<()> {
     let logger = if config.logging.enabled {
         Some(Arc::new(
             logging::RequestLogger::new(&config.logging.path)
-                .with_context(|| format!("opening log file {}", config.logging.path))?,
+                .with_context(|| format!("opening log file {}", config.logging.path))?
+                .with_bodies(config.logging.bodies),
         ))
     } else {
         None
@@ -198,7 +200,14 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding to {addr}"))?;
     tracing::info!("opensourcellmrouter listening on {addr}");
-    axum::serve(listener, app).await?;
+    if otel_state.is_some() {
+        // Stop gracefully so the batch exporters below get to flush. With
+        // telemetry off there is nothing to flush, and shutdown behaves
+        // exactly as before.
+        serve_until_stopped(listener, app).await?;
+    } else {
+        axum::serve(listener, app).await?;
+    }
 
     if let Some(otel_state) = otel_state {
         otel_state.tracer_provider.shutdown().context("shutting down OTel tracer provider")?;
@@ -207,6 +216,58 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// How long requests in flight get to finish after SIGTERM or Ctrl-C before
+/// the router flushes its telemetry and exits anyway. Open dashboard SSE
+/// streams never finish on their own, so without a limit a graceful shutdown
+/// would wait until systemd's SIGKILL and the flush would never run.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
+
+/// Serves until SIGTERM or Ctrl-C, then stops accepting connections and
+/// gives requests in flight up to [`SHUTDOWN_DRAIN`] to finish. Used only
+/// with telemetry on.
+async fn serve_until_stopped(listener: tokio::net::TcpListener, app: axum::Router) -> anyhow::Result<()> {
+    let stopping = Arc::new(tokio::sync::Notify::new());
+    let signal = stopping.clone();
+    let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        tracing::info!("shutting down: draining requests for up to {}s", SHUTDOWN_DRAIN.as_secs());
+        signal.notify_one();
+    });
+    tokio::select! {
+        served = serve => served?,
+        () = async {
+            stopping.notified().await;
+            tokio::time::sleep(SHUTDOWN_DRAIN).await;
+        } => tracing::warn!("shutting down: requests still open after {}s; closing them", SHUTDOWN_DRAIN.as_secs()),
+    }
+    Ok(())
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM (what systemd sends) on Unix.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!("can't listen for SIGTERM: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = term => {},
+    }
 }
 
 /// How long to wait for a provider to accept a connection.
@@ -334,6 +395,7 @@ fn otlp_signal_url(base: &str, signal: &str) -> String {
 /// metric, and log layers; otherwise the subscriber behaves exactly as it
 /// did before telemetry support existed.
 fn init_telemetry(telemetry: &config::TelemetryConfig) -> anyhow::Result<Option<OtelState>> {
+    propagation::set_enabled(telemetry.enabled);
     if !telemetry.enabled {
         tracing_subscriber::registry()
             .with(tracing_subscriber::EnvFilter::from_default_env())
@@ -352,8 +414,14 @@ fn init_telemetry(telemetry: &config::TelemetryConfig) -> anyhow::Result<Option<
     let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_batch_exporter(span_exporter)
         .with_resource(resource.clone())
-        .with_sampler(opentelemetry_sdk::trace::Sampler::TraceIdRatioBased(telemetry.sample_ratio))
+        // A caller's sampling decision wins (it arrives in `traceparent`, see
+        // `crate::propagation`), so a trace sampled upstream isn't cut at
+        // the router; `sample_ratio` decides only for traces that start here.
+        .with_sampler(opentelemetry_sdk::trace::Sampler::ParentBased(Box::new(
+            opentelemetry_sdk::trace::Sampler::TraceIdRatioBased(telemetry.sample_ratio),
+        )))
         .build();
+    opentelemetry::global::set_text_map_propagator(opentelemetry_sdk::propagation::TraceContextPropagator::new());
     let tracer = tracer_provider.tracer("opensourcellmrouter");
 
     let metric_exporter = opentelemetry_otlp::MetricExporter::builder()

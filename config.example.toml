@@ -63,6 +63,7 @@ dashboard = true
 [logging]
 enabled = true
 path    = "logs/requests.jsonl"
+# bodies = false   # keep prompts and replies out of the log (see docs/telemetry.md)
 
 # OpenTelemetry traces/metrics/logs over OTLP/HTTP — see docs/telemetry.md.
 # Disabled by default; omit this section entirely to leave it off.

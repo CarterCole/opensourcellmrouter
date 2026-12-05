@@ -90,6 +90,7 @@ use tokio::sync::OnceCell;
 use super::{Classification, Classifier, ClassifierContext, ModelOption, check_models, clip, latest_user_text};
 use crate::canonical::{ChatRequest, ContentPart, Message, Role, RouteChoice};
 use crate::config::ProviderConfig;
+use crate::propagation::SendTraced;
 
 /// Id of the one question in each request to cev.
 const QUESTION: &str = "route";
@@ -244,7 +245,7 @@ async fn call<T: DeserializeOwned>(mut request: reqwest::RequestBuilder, key: &O
     if let Some(key) = key {
         request = request.bearer_auth(key);
     }
-    let response = request.send().await.map_err(transport)?;
+    let response = request.send_traced(tracing::info_span!("cev.http")).await.map_err(transport)?;
     let status = response.status();
     let body = response.text().await.map_err(transport)?;
     if !status.is_success() {

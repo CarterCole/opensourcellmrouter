@@ -16,6 +16,31 @@ request (tower_http root span, one per HTTP request)
             └─ provider.http — fields: provider, kind (openai_chat, ollama_chat, ...)
 ```
 
+With telemetry on, `request` is at `info` level, so it exists under the
+service's `RUST_LOG=info` and the response's `x-request-id` is the real
+trace id. With telemetry off it stays at `debug` and log output is
+unchanged.
+
+## Trace context across services
+
+The router speaks W3C trace context (`traceparent`, `tracestate`) when
+telemetry is enabled:
+
+- **In:** a request that carries `traceparent` gets a `request` span in the
+  caller's trace, not a new one. The `x-request-id` response header and the
+  request log's `trace_id` then hold the caller's trace id.
+- **Out:** every upstream call (`provider.http`, `cev.http`,
+  `decisions.http`) carries a `traceparent` naming its own span, so a
+  provider or service that reads it continues the trace as that span's
+  child.
+- **Sampling** is parent-based: a caller's sampled flag wins, and
+  `sample_ratio` decides only for traces that start at the router.
+- **Conversation id:** the client's `x-session-id` is recorded on the
+  `request` span as `session.id` and `gen_ai.conversation.id`, so all the
+  turns of one conversation can be found together in the trace backend.
+
+With telemetry disabled no header is read or added.
+
 For streaming requests (`stream: true`), a second span, `dispatch_stream.body`,
 covers the lifetime of the spawned task that proxies the SSE stream to the
 client — `dispatch_stream` itself only covers setup (classify, route, open
@@ -102,7 +127,7 @@ sample_ratio  = 1.0                       # trace sampling, 0.0-1.0
 | `enabled` | `false` | Turn OTel export on. When `false` (or the section is omitted), no exporters are constructed and `tracing` behaves exactly as without this feature. |
 | `otlp_endpoint` | `http://localhost:4318` | OTLP/HTTP base endpoint; `/v1/traces`, `/v1/metrics` and `/v1/logs` are appended. |
 | `service_name` | `opensourcellmrouter` | `service.name` resource attribute. |
-| `sample_ratio` | `1.0` | Fraction of traces sampled. Applies to traces only — metrics and logs are always exported in full when enabled. |
+| `sample_ratio` | `1.0` | Fraction of traces sampled, for traces that start at the router; a caller's `traceparent` decision wins. Applies to traces only — metrics and logs are always exported in full when enabled. |
 
 A collector that wants auth gets it from the standard env var, e.g. in `.env`:
 `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>` (values are URL-encoded).
@@ -113,6 +138,19 @@ Every `Complete` event in the JSONL request log (`[logging]`) and SSE feed
 now carries a `trace_id` field (a hex string, `null` when telemetry is
 disabled). Paste it into your backend's trace search (e.g. Jaeger's
 "Trace ID" search box) to jump straight from a logged request to its trace.
+
+The request log holds every prompt and reply. Before shipping it to a log
+store, set `[logging] bodies = false`: lines keep who, which model, timing,
+tags, usage, errors and `trace_id`, with `system`, `messages` and the reply's
+text and tool calls emptied. The dashboard feed still shows them.
+
+## Sending it to VictoriaMetrics, VictoriaLogs and VictoriaTraces
+
+Point `otlp_endpoint` at an OpenTelemetry Collector that fans the three
+signals out: metrics to VictoriaMetrics' `/opentelemetry/v1/metrics`, logs to
+VictoriaLogs' `/insert/opentelemetry/v1/logs`, traces to VictoriaTraces'
+`/insert/opentelemetry/v1/traces`. Only the `tracing` log lines go out as OTel
+logs; the JSONL request log stays a local file.
 
 ## Local verification
 
@@ -128,7 +166,10 @@ collector needed for local testing. Set `[telemetry] enabled = true`,
 requests, then open `http://localhost:16686` and search for service
 `opensourcellmrouter`.
 
-Note that both the trace batch processor and the metrics periodic reader
-buffer in memory and flush on an interval (or on graceful shutdown) — sending
-one request and immediately killing the process may not be enough time to
-see it exported.
+Both the trace batch processor and the metrics periodic reader buffer in
+memory and flush on an interval, and on shutdown. With telemetry on, on
+SIGTERM (what systemd sends) or Ctrl-C the router stops accepting
+connections, gives requests in flight up to 10 s to finish (open dashboard
+streams never do, so they are cut then), and flushes all three exporters
+before it exits. A SIGKILL still loses whatever was buffered. With
+telemetry off, shutdown behaves as before.

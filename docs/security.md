@@ -270,7 +270,9 @@ is configured, the credential does this job and any host name works.
 The request log (`[logging]`) and the dashboard feed hold every system
 prompt, message and response. A new log file is created readable by its
 owner only (`0600`); one created by an older version keeps its mode, so
-check it (`chmod 600 logs/requests.jsonl`). The `cev` classifier stores
+check it (`chmod 600 logs/requests.jsonl`). `[logging] bodies = false`
+keeps prompts and replies out of the file; the dashboard feed still shows
+them. The `cev` classifier stores
 what it's shown of each request (the system prompt, the latest user
 message and its images) in its own database.
 

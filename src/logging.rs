@@ -110,6 +110,8 @@ impl LogEntry {
 
 pub struct RequestLogger {
     file: Mutex<std::fs::File>,
+    /// See `LoggingConfig::bodies`.
+    bodies: bool,
 }
 
 impl RequestLogger {
@@ -127,7 +129,28 @@ impl RequestLogger {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options.open(path)?;
-        Ok(RequestLogger { file: Mutex::new(file) })
+        Ok(RequestLogger { file: Mutex::new(file), bodies: true })
+    }
+
+    /// Whether lines keep prompts and replies (see `LoggingConfig::bodies`).
+    pub fn with_bodies(mut self, bodies: bool) -> Self {
+        self.bodies = bodies;
+        self
+    }
+
+    /// Writes one serialized [`RouterEvent`], without its prompt and reply
+    /// unless this logger keeps bodies.
+    pub fn log_event(&self, line: &str) {
+        if self.bodies {
+            return self.log_line(line);
+        }
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(mut value) => {
+                strip_bodies(&mut value);
+                self.log_line(&value.to_string());
+            }
+            Err(err) => tracing::warn!("failed to re-read log entry: {err}"),
+        }
     }
 
     /// Appends a pre-serialized JSON line to the log file.
@@ -136,6 +159,22 @@ impl RequestLogger {
         if let Err(err) = writeln!(file, "{line}") {
             tracing::warn!("failed to write log entry: {err}");
         }
+    }
+}
+
+/// Empties a `Complete` line's prompt and reply text — `system`, `messages`,
+/// and the response's `content` and `tool_calls` — leaving the fields in
+/// place so the line still reads back as a [`RouterEvent`]. Usage, stop
+/// reason and the rest stay.
+fn strip_bodies(value: &mut serde_json::Value) {
+    use serde_json::Value;
+
+    let Some(entry) = value.as_object_mut() else { return };
+    entry.insert("system".into(), Value::Null);
+    entry.insert("messages".into(), Value::Array(Vec::new()));
+    if let Some(response) = entry.get_mut("response").and_then(|r| r.as_object_mut()) {
+        response.insert("content".into(), Value::String(String::new()));
+        response.remove("tool_calls");
     }
 }
 
@@ -174,5 +213,17 @@ mod tests {
         let json = r#"{"type":"start","id":1,"ts_ms":1781573328452,"model":"llama3.1:8b","in_flight":2}"#;
         let event: RouterEvent = serde_json::from_str(json).unwrap();
         assert!(matches!(event, RouterEvent::Start { id: 1, .. }));
+    }
+
+    #[test]
+    fn without_bodies_a_line_keeps_everything_but_the_text() {
+        let line = r#"{"type":"complete","id":3,"ts_ms":1,"provider":"p","requested_model":"m","sent_model":"m","duration_ms":5,"tags":[],"trace_id":"abc","plugins":[],"system":"secret system","messages":[{"role":"user","content":[{"type":"text","text":"secret prompt"}]}],"response":{"id":"r","model":"m","content":"secret reply","stop_reason":"end_turn","usage":{"input_tokens":7,"output_tokens":2}},"error":null}"#;
+        let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+        strip_bodies(&mut value);
+        let out = value.to_string();
+        assert!(!out.contains("secret"), "{out}");
+        assert!(out.contains(r#""trace_id":"abc""#) && out.contains(r#""input_tokens":7"#), "{out}");
+        let event: RouterEvent = serde_json::from_str(&out).unwrap();
+        assert!(matches!(event, RouterEvent::Complete { .. }));
     }
 }
