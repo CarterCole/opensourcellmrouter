@@ -5,13 +5,13 @@ use bytes::Bytes;
 use reqwest::{Client, Method, RequestBuilder};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::Instrument;
 
 use std::time::{Duration, Instant};
 
 use crate::canonical::{ChatRequest, ChatResponse, StreamEvent};
 use crate::config::{ComfyConfig, ProviderConfig, ProviderFormat};
 use crate::formats::{anthropic, comfy, google, ollama, openai};
+use crate::propagation::SendTraced;
 
 /// A stream of canonical [`StreamEvent`]s from an upstream provider,
 /// format-agnostic so the caller can render it into whichever wire format
@@ -276,8 +276,7 @@ impl Provider {
         rb = fwd.apply(rb);
 
         let resp = rb
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "openai_stream"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "openai_stream"))
             .await
             .with_context(|| format!("calling provider '{}'", self.name))?;
         let status = resp.status();
@@ -337,8 +336,7 @@ impl Provider {
     async fn stream_anthropic(&self, client: &Client, req: &ChatRequest) -> anyhow::Result<ChunkStream> {
         let resp = self
             .anthropic_post(client, req)?
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "anthropic_stream"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "anthropic_stream"))
             .await
             .with_context(|| format!("calling provider '{}'", self.name))?;
         let status = resp.status();
@@ -402,8 +400,7 @@ impl Provider {
         }
 
         let resp = rb
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "ollama_stream"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "ollama_stream"))
             .await
             .with_context(|| format!("calling provider '{}'", self.name))?;
         let status = resp.status();
@@ -483,8 +480,7 @@ impl Provider {
             .post(&url)
             .header("x-goog-api-key", &key)
             .json(body)
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = kind))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = kind))
             .await
             .with_context(|| format!("calling provider '{}'", self.name))?;
         let status = resp.status();
@@ -561,8 +557,7 @@ impl Provider {
         let resp = client
             .post(&submit_url)
             .json(&serde_json::json!({"prompt": graph, "client_id": client_id}))
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "comfy_prompt"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "comfy_prompt"))
             .await
             .with_context(|| format!("submitting prompt to comfy provider '{}'", self.name))?;
         let status = resp.status();
@@ -583,7 +578,7 @@ impl Provider {
             tokio::time::sleep(Duration::from_millis(800)).await;
             let hist: serde_json::Value = client
                 .get(&history_url)
-                .send()
+                .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "comfy_history"))
                 .await
                 .with_context(|| format!("polling comfy history on '{}'", self.name))?
                 .json()
@@ -609,8 +604,7 @@ impl Provider {
             );
             let bytes = client
                 .get(&view_url)
-                .send()
-                .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "comfy_view"))
+                .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "comfy_view"))
                 .await
                 .with_context(|| format!("fetching comfy image from '{}'", self.name))?
                 .bytes()
@@ -640,8 +634,7 @@ impl Provider {
             .post(&url)
             .header("x-goog-api-key", &key)
             .json(&body)
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "google_embed"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "google_embed"))
             .await
             .with_context(|| format!("calling provider '{}'", self.name))?;
         let status = resp.status();
@@ -727,8 +720,7 @@ impl Provider {
             let resp = client
                 .get(&url)
                 .header("x-goog-api-key", &key)
-                .send()
-                .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "list_models"))
+                .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "list_models"))
                 .await
                 .with_context(|| format!("listing models for provider '{}'", self.name))?;
             let status = resp.status();
@@ -771,8 +763,7 @@ impl Provider {
             .post(&url)
             .header("x-goog-api-key", &key)
             .json(&body)
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "google_generate"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "google_generate"))
             .await
             .with_context(|| format!("calling provider '{}'", self.name))?;
         let status = resp.status();
@@ -801,8 +792,7 @@ impl Provider {
             .post(&url)
             .header("x-goog-api-key", &key)
             .json(&body)
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "google_stream"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "google_stream"))
             .await
             .with_context(|| format!("calling provider '{}'", self.name))?;
         let status = resp.status();
@@ -871,8 +861,7 @@ impl Provider {
                 .get(&url)
                 .header("x-api-key", &key)
                 .header("anthropic-version", "2023-06-01")
-                .send()
-                .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "list_models"))
+                .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "list_models"))
                 .await
                 .with_context(|| format!("listing models for provider '{}'", self.name))?;
             let status = resp.status();
@@ -925,7 +914,7 @@ impl Provider {
                 _ => rb,
             };
         }
-        match rb.send().instrument(tracing::debug_span!("provider.probe", provider = %self.name)).await {
+        match rb.send_traced(tracing::debug_span!("provider.probe", provider = %self.name)).await {
             Ok(resp) if resp.status().is_server_error() => Err(format!("probe answered {}", resp.status())),
             Ok(_) => Ok(()),
             Err(err) if err.is_timeout() => Err(format!("probe timed out after {}s", timeout.as_secs())),
@@ -940,8 +929,7 @@ impl Provider {
             rb = rb.bearer_auth(key);
         }
         let resp = rb
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind))
             .await
             .with_context(|| format!("listing models for provider '{}'", self.name))?;
         let status = resp.status();
@@ -1001,8 +989,7 @@ impl Provider {
         rb = fwd.apply(rb);
 
         let resp = rb
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "proxy"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "proxy"))
             .await
             .with_context(|| format!("proxying '{subpath}' to provider '{}'", self.name))?;
         let status = resp.status();
@@ -1035,8 +1022,7 @@ impl Provider {
         }
 
         let resp = rb
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "show_model"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "show_model"))
             .await
             .with_context(|| format!("fetching capabilities for model '{model}' on provider '{}'", self.name))?;
         let status = resp.status();
@@ -1075,8 +1061,7 @@ impl Provider {
         rb = fwd.apply(rb);
 
         let resp = rb
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "openai_chat"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "openai_chat"))
             .await
             .with_context(|| format!("calling provider '{}'", self.name))?;
         let status = resp.status();
@@ -1112,8 +1097,7 @@ impl Provider {
     async fn send_anthropic(&self, client: &Client, req: &ChatRequest) -> anyhow::Result<ChatResponse> {
         let resp = self
             .anthropic_post(client, req)?
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "anthropic_messages"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "anthropic_messages"))
             .await
             .with_context(|| format!("calling provider '{}'", self.name))?;
         let status = resp.status();
@@ -1138,8 +1122,7 @@ impl Provider {
         }
 
         let resp = rb
-            .send()
-            .instrument(tracing::info_span!("provider.http", provider = %self.name, kind = "ollama_chat"))
+            .send_traced(tracing::info_span!("provider.http", provider = %self.name, kind = "ollama_chat"))
             .await
             .with_context(|| format!("calling provider '{}'", self.name))?;
         let status = resp.status();

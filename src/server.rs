@@ -32,6 +32,7 @@ use crate::config::ProviderFormat;
 use crate::formats::{anthropic, google, openai, responses};
 use crate::logging::{LogEntry, RequestLogger, RouterEvent};
 use crate::plugins::{Flow, Plugin, PluginContext, PluginRegistry, Stage};
+use crate::propagation::SendTraced;
 use crate::provider::{ForwardHeaders, Provider, ProxyResponse};
 use crate::router::ModelRouter;
 use crate::speed::TokenClock;
@@ -136,8 +137,39 @@ pub fn build_app(state: AppState, dashboard: bool) -> AxumRouter {
 
     // The request span records the path but not the query string, which can
     // carry `?api_key=` (see `presented_key`).
+    //
+    // With telemetry on it is the root of the router's trace — or a child of
+    // the caller's, when the caller sent `traceparent` (see
+    // `crate::propagation`) — so it is at `info`, the level the service runs
+    // at; at `debug` it would never exist, traces would root at `dispatch`
+    // and `x-request-id` would fall back to the counter. It carries the
+    // client's `x-session-id` as the conversation id, so one conversation's
+    // requests can be found together. With telemetry off it stays at
+    // `debug`, so log output is unchanged.
     let trace = tower_http::trace::TraceLayer::new_for_http().make_span_with(|req: &Request| {
-        tracing::debug_span!("request", method = %req.method(), path = %req.uri().path(), version = ?req.version())
+        if !crate::propagation::enabled() {
+            return tracing::debug_span!(
+                "request",
+                method = %req.method(),
+                path = %req.uri().path(),
+                version = ?req.version()
+            );
+        }
+        let span = tracing::info_span!(
+            "request",
+            otel.kind = "server",
+            method = %req.method(),
+            path = %req.uri().path(),
+            version = ?req.version(),
+            session.id = tracing::field::Empty,
+            gen_ai.conversation.id = tracing::field::Empty,
+        );
+        if let Some(session) = req.headers().get("x-session-id").and_then(|v| v.to_str().ok()) {
+            span.record("session.id", session);
+            span.record("gen_ai.conversation.id", session);
+        }
+        crate::propagation::set_remote_parent(&span, req.headers());
+        span
     });
 
     AxumRouter::new()
@@ -851,8 +883,7 @@ async fn decisions(State(state): State<AppState>, body: Bytes) -> Response {
         .header("x-goog-api-key", &d.api_key)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body)
-        .send()
-        .instrument(tracing::info_span!("decisions.http"))
+        .send_traced(tracing::info_span!("decisions.http"))
         .await;
     match resp {
         Ok(r) => {
