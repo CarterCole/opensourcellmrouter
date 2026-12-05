@@ -246,11 +246,17 @@ fn default_quality_bias() -> f64 {
 pub struct LoggingConfig {
     pub enabled: bool,
     pub path: String,
+    /// Whether each line keeps the prompt and the reply: `system`,
+    /// `messages` and the response's text and tool calls. `false` keeps
+    /// everything else (who, which model, timing, tags, usage, errors,
+    /// `trace_id`), for a log that is shipped somewhere else, such as a
+    /// log store. The dashboard feed is unaffected.
+    pub bodies: bool,
 }
 
 impl Default for LoggingConfig {
     fn default() -> Self {
-        LoggingConfig { enabled: false, path: "logs/requests.jsonl".to_string() }
+        LoggingConfig { enabled: false, path: "logs/requests.jsonl".to_string(), bodies: true }
     }
 }
 

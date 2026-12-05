@@ -108,7 +108,8 @@ async fn main() -> anyhow::Result<()> {
     let logger = if config.logging.enabled {
         Some(Arc::new(
             logging::RequestLogger::new(&config.logging.path)
-                .with_context(|| format!("opening log file {}", config.logging.path))?,
+                .with_context(|| format!("opening log file {}", config.logging.path))?
+                .with_bodies(config.logging.bodies),
         ))
     } else {
         None

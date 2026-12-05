@@ -114,6 +114,11 @@ now carries a `trace_id` field (a hex string, `null` when telemetry is
 disabled). Paste it into your backend's trace search (e.g. Jaeger's
 "Trace ID" search box) to jump straight from a logged request to its trace.
 
+The request log holds every prompt and reply. Before shipping it to a log
+store, set `[logging] bodies = false`: lines keep who, which model, timing,
+tags, usage, errors and `trace_id`, with `system`, `messages` and the reply's
+text and tool calls emptied. The dashboard feed still shows them.
+
 ## Local verification
 
 ```bash

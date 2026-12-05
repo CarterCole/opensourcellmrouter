@@ -331,9 +331,10 @@ Prints each request's classifier tags, routing decision, and response to stdout 
 [logging]
 enabled = true
 path    = "logs/requests.jsonl"
+# bodies = false   # keep prompts and replies out of the log
 ```
 
-Every completed request is appended as a line of JSON including provider, requested model, sent model, tags, plugins, messages, response, and duration.
+Every completed request is appended as a line of JSON including provider, requested model, sent model, tags, plugins, messages, response, and duration. With `bodies = false` the line keeps everything but the prompt and reply text (`system`, `messages`, and the response's content and tool calls), for a log shipped to a log store; the dashboard feed still shows them.
 
 ---
 

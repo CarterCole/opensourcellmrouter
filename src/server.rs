@@ -1178,7 +1178,7 @@ fn broadcast(state: &AppState, event: &RouterEvent) {
         record_classification(entry);
         record_spend(state, entry);
         if let Some(logger) = &state.logger {
-            logger.log_line(&line);
+            logger.log_event(&line);
         }
     }
 
