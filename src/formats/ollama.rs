@@ -8,7 +8,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::canonical::{ChatRequest, ChatResponse, ContentPart, Message, Role, StopReason, ToolCall, Usage};
+use crate::canonical::{
+    ChatRequest, ChatResponse, ContentPart, Message, Role, StopReason, StreamEvent, ToolCall, Usage,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OllamaMessage {
@@ -304,6 +306,60 @@ impl From<&ChatRequest> for OllamaChatRequest {
     }
 }
 
+/// Ollama's `done_reason`, as a canonical [`StopReason`].
+fn stop_reason_from_done_reason(reason: Option<&str>) -> StopReason {
+    match reason {
+        Some("stop") => StopReason::EndTurn,
+        Some("length") => StopReason::MaxTokens,
+        _ => StopReason::Other,
+    }
+}
+
+/// Turns the NDJSON chunks of a streamed `/api/chat` reply into canonical
+/// [`StreamEvent`]s. Ollama sends each tool call whole (name and parsed
+/// arguments) on a chunk of its own, so each becomes a `ToolCallStart`
+/// followed by one `ToolCallDelta` carrying all its arguments.
+#[derive(Default)]
+pub struct OllamaStreamDecoder {
+    tool_calls: usize,
+    done: bool,
+}
+
+impl OllamaStreamDecoder {
+    pub fn decode(&mut self, chunk: OllamaChatResponse) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        if !chunk.message.content.is_empty() {
+            events.push(StreamEvent::TextDelta { text: chunk.message.content });
+        }
+        for tc in chunk.message.tool_calls {
+            // Ollama doesn't assign call IDs; synthesize one, numbered
+            // across the whole reply.
+            let id = format!("ollama-call-{}", self.tool_calls);
+            self.tool_calls += 1;
+            events.push(StreamEvent::ToolCallStart { id: id.clone(), name: tc.function.name });
+            events.push(StreamEvent::ToolCallDelta { id, partial_input: tc.function.arguments.to_string() });
+        }
+        if chunk.done {
+            self.done = true;
+            let stop_reason = if self.tool_calls > 0 {
+                StopReason::ToolUse
+            } else {
+                stop_reason_from_done_reason(chunk.done_reason.as_deref())
+            };
+            events.push(StreamEvent::Done {
+                stop_reason,
+                usage: Usage { input_tokens: chunk.prompt_eval_count, output_tokens: chunk.eval_count },
+            });
+        }
+        events
+    }
+
+    /// Whether the final (`"done": true`) chunk has been decoded.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
 /// A reply from a provider that speaks Ollama's native API.
 impl From<OllamaChatResponse> for ChatResponse {
     fn from(resp: OllamaChatResponse) -> Self {
@@ -323,11 +379,7 @@ impl From<OllamaChatResponse> for ChatResponse {
         let stop_reason = if !tool_calls.is_empty() {
             StopReason::ToolUse
         } else {
-            match resp.done_reason.as_deref() {
-                Some("stop") => StopReason::EndTurn,
-                Some("length") => StopReason::MaxTokens,
-                _ => StopReason::Other,
-            }
+            stop_reason_from_done_reason(resp.done_reason.as_deref())
         };
 
         ChatResponse {
@@ -597,5 +649,38 @@ mod tests {
         let req = base_request(vec![Message::text(Role::User, "hi")]);
         let body = serde_json::to_value(OllamaChatRequest::from(&req)).unwrap();
         assert!(body.get("options").is_none());
+    }
+
+    #[test]
+    fn stream_decoder_passes_tool_calls_and_length_stops_through() {
+        let chunk = |v: serde_json::Value| serde_json::from_value::<OllamaChatResponse>(v).unwrap();
+        let mut decoder = OllamaStreamDecoder::default();
+        let events = decoder.decode(chunk(serde_json::json!({
+            "model": "m",
+            "message": {"content": "", "tool_calls": [{"function": {"name": "f", "arguments": {"x": 1}}}]},
+        })));
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ToolCallStart { id: "ollama-call-0".into(), name: "f".into() },
+                StreamEvent::ToolCallDelta { id: "ollama-call-0".into(), partial_input: r#"{"x":1}"#.into() },
+            ]
+        );
+        assert!(!decoder.is_done());
+        let events = decoder.decode(chunk(serde_json::json!({
+            "model": "m", "done": true, "done_reason": "stop", "prompt_eval_count": 4, "eval_count": 2,
+        })));
+        assert_eq!(
+            events,
+            vec![StreamEvent::Done {
+                stop_reason: StopReason::ToolUse,
+                usage: Usage { input_tokens: 4, output_tokens: 2 }
+            }]
+        );
+        assert!(decoder.is_done());
+
+        let mut decoder = OllamaStreamDecoder::default();
+        let events = decoder.decode(chunk(serde_json::json!({"model": "m", "done": true, "done_reason": "length"})));
+        assert!(matches!(events[..], [StreamEvent::Done { stop_reason: StopReason::MaxTokens, .. }]));
     }
 }

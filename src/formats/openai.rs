@@ -109,6 +109,11 @@ pub struct OpenAiChatRequest {
     pub messages: Vec<OpenAiMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// Inbound only: newer OpenAI clients send this in place of `max_tokens`
+    /// (which OpenAI deprecated for it). Folded into the canonical
+    /// `max_tokens`; outbound requests always use `max_tokens`.
+    #[serde(default, skip_serializing)]
+    pub max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,6 +132,12 @@ pub struct OpenAiChatRequest {
     pub tools: Vec<OpenAiTool>,
     #[serde(default)]
     pub stream: bool,
+    /// Inbound: whether the client wants a trailing usage chunk in its
+    /// stream. Outbound: always `include_usage` on a streamed request, since
+    /// the stream's usage is the only token count a streamed request has
+    /// (spend, budgets, metrics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
     /// OpenRouter/numes-style reasoning control, e.g. `{"effort": "high"}` or
     /// `{"enabled": false}`. Mapped to the canonical `effort` level (which each
     /// provider translates — e.g. Gemini's `thinkingConfig`). See
@@ -166,11 +177,21 @@ impl ReasoningConfig {
     }
 }
 
+/// `stream_options` on an OpenAI chat request.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: bool,
+}
+
+/// `response_format`: `{"type": "json_schema", "json_schema": {...}}`, or
+/// `{"type": "json_object"}` / `{"type": "text"}`, which carry no schema.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ResponseFormat {
     #[serde(rename = "type")]
     pub format_type: String,
-    pub json_schema: JsonSchemaFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_schema: Option<JsonSchemaFormat>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -324,12 +345,21 @@ fn openai_messages_from_canonical(msg: &Message) -> Vec<OpenAiMessage> {
 /// An inbound request from a client speaking the OpenAI format.
 impl From<OpenAiChatRequest> for ChatRequest {
     fn from(req: OpenAiChatRequest) -> Self {
-        let mut system = None;
+        let mut system: Option<String> = None;
         let mut messages = Vec::with_capacity(req.messages.len());
 
         for msg in req.messages {
             match msg.role.as_str() {
-                "system" => system = Some(openai_content_to_text(msg.content)),
+                // `developer` is OpenAI's newer name for `system`. Several
+                // system messages are kept, in order, rather than the last
+                // one replacing the rest.
+                "system" | "developer" => {
+                    let text = openai_content_to_text(msg.content);
+                    system = Some(match system {
+                        Some(earlier) => format!("{earlier}\n\n{text}"),
+                        None => text,
+                    });
+                }
                 "assistant" => {
                     let mut content = content_parts_from_openai(msg.content);
                     for tc in msg.tool_calls.into_iter().flatten() {
@@ -350,8 +380,11 @@ impl From<OpenAiChatRequest> for ChatRequest {
             }
         }
 
-        let output_schema =
-            req.response_format.filter(|f| f.format_type == "json_schema").map(|f| f.json_schema.schema);
+        let output_schema = req
+            .response_format
+            .filter(|f| f.format_type == "json_schema")
+            .and_then(|f| f.json_schema)
+            .map(|f| f.schema);
 
         let tools = req
             .tools
@@ -369,7 +402,7 @@ impl From<OpenAiChatRequest> for ChatRequest {
             model: req.model,
             system,
             messages,
-            max_tokens: req.max_tokens,
+            max_tokens: req.max_tokens.or(req.max_completion_tokens),
             temperature: req.temperature,
             top_p: req.top_p,
             seed: req.seed,
@@ -403,7 +436,7 @@ impl From<&ChatRequest> for OpenAiChatRequest {
 
         let response_format = req.output_schema.clone().map(|schema| ResponseFormat {
             format_type: "json_schema".to_string(),
-            json_schema: JsonSchemaFormat { name: default_schema_name(), schema, strict: true },
+            json_schema: Some(JsonSchemaFormat { name: default_schema_name(), schema, strict: true }),
         });
 
         let tools = req
@@ -429,9 +462,11 @@ impl From<&ChatRequest> for OpenAiChatRequest {
             top_p: req.top_p,
             seed: req.seed,
             stop: req.stop.clone(),
+            max_completion_tokens: None,
             response_format,
             tools,
             stream: req.stream,
+            stream_options: req.stream.then_some(StreamOptions { include_usage: true }),
             reasoning,
             plugins: Vec::new(),
         }
@@ -575,14 +610,24 @@ pub struct OpenAiStreamFunctionDelta {
 /// [`StreamEvent`]s. Stateful because a tool call's `id` is only present on
 /// the chunk that opens it — later chunks identify it by `index` alone, so
 /// this tracks `index -> id` across calls to [`Self::decode`].
+///
+/// [`StreamEvent::Done`] isn't emitted when `finish_reason` arrives: with
+/// `stream_options.include_usage`, OpenAI sends the usage in one more chunk
+/// after it (with no `choices`), so the decoder holds the stop reason until
+/// the stream ends and [`Self::finish`] emits `Done` with both.
 #[derive(Default)]
 pub struct OpenAiStreamDecoder {
     tool_call_ids: HashMap<u32, String>,
+    stop_reason: Option<StopReason>,
+    usage: Option<Usage>,
 }
 
 impl OpenAiStreamDecoder {
     pub fn decode(&mut self, chunk: OpenAiStreamChunk) -> Vec<StreamEvent> {
         let mut events = Vec::new();
+        if let Some(u) = chunk.usage {
+            self.usage = Some(Usage { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens });
+        }
         let Some(choice) = chunk.choices.into_iter().next() else {
             return events;
         };
@@ -612,21 +657,34 @@ impl OpenAiStreamDecoder {
         }
 
         if let Some(reason) = choice.finish_reason {
-            let usage = chunk
-                .usage
-                .map(|u| Usage { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens })
-                .unwrap_or_default();
-            events.push(StreamEvent::Done { stop_reason: stop_reason_from_finish_reason(Some(&reason)), usage });
+            self.stop_reason = Some(stop_reason_from_finish_reason(Some(&reason)));
         }
 
         events
+    }
+
+    /// The closing [`StreamEvent::Done`], once the upstream's stream is over
+    /// (`data: [DONE]`, or the connection closed). `saw_done` is whether the
+    /// upstream sent `[DONE]`. `None` when the stream was cut short: it
+    /// closed with neither a `finish_reason` nor `[DONE]`.
+    pub fn finish(&mut self, saw_done: bool) -> Option<StreamEvent> {
+        let stop_reason = match self.stop_reason.take() {
+            Some(reason) => reason,
+            None if saw_done => StopReason::Other,
+            None => return None,
+        };
+        Some(StreamEvent::Done { stop_reason, usage: self.usage.take().unwrap_or_default() })
     }
 }
 
 /// Renders a canonical stream as OpenAI `chat.completion.chunk` SSE — the
 /// shape `/v1/chat/completions` clients (e.g. Copilot CLI) expect, whether
 /// the upstream that produced the events was itself OpenAI- or Ollama-shaped.
-pub fn render_stream<S>(mut events: S, model: String) -> ReceiverStream<anyhow::Result<Bytes>>
+///
+/// With `include_usage` (the client's `stream_options.include_usage`), the
+/// stream's token usage follows the finishing chunk in a chunk of its own
+/// with empty `choices`, as OpenAI sends it.
+pub fn render_stream<S>(mut events: S, model: String, include_usage: bool) -> ReceiverStream<anyhow::Result<Bytes>>
 where
     S: Stream<Item = anyhow::Result<StreamEvent>> + Unpin + Send + 'static,
 {
@@ -648,6 +706,7 @@ where
 
             chunk_id += 1;
             let mut finish_reason: Option<&'static str> = None;
+            let mut usage_chunk: Option<serde_json::Value> = None;
             let delta = match event {
                 StreamEvent::TextDelta { text } => json!({"content": text}),
                 StreamEvent::ToolCallStart { id, name } => {
@@ -671,7 +730,20 @@ where
                     });
                     json!({"tool_calls": [{"index": index, "function": {"arguments": partial_input}}]})
                 }
-                StreamEvent::Done { stop_reason, .. } => {
+                StreamEvent::Done { stop_reason, usage } => {
+                    if include_usage {
+                        usage_chunk = Some(json!({
+                            "id": format!("chatcmpl-{chunk_id}"),
+                            "object": "chat.completion.chunk",
+                            "model": &model,
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": usage.input_tokens,
+                                "completion_tokens": usage.output_tokens,
+                                "total_tokens": usage.input_tokens + usage.output_tokens,
+                            },
+                        }));
+                    }
                     finish_reason = Some(match stop_reason {
                         StopReason::EndTurn => "stop",
                         StopReason::MaxTokens => "length",
@@ -690,6 +762,11 @@ where
             });
 
             if tx.send(Ok(Bytes::from(format!("data: {sse}\n\n")))).await.is_err() {
+                return;
+            }
+            if let Some(usage) = usage_chunk
+                && tx.send(Ok(Bytes::from(format!("data: {usage}\n\n")))).await.is_err()
+            {
                 return;
             }
         }
@@ -812,9 +889,15 @@ mod tests {
             top_p: None,
             seed: None,
             stop: Vec::new(),
+            max_completion_tokens: None,
+            stream_options: None,
             response_format: Some(ResponseFormat {
                 format_type: "json_schema".to_string(),
-                json_schema: JsonSchemaFormat { name: "contact".to_string(), schema: schema.clone(), strict: true },
+                json_schema: Some(JsonSchemaFormat {
+                    name: "contact".to_string(),
+                    schema: schema.clone(),
+                    strict: true,
+                }),
             }),
             tools: Vec::new(),
             stream: false,
@@ -836,6 +919,8 @@ mod tests {
             top_p: None,
             seed: None,
             stop: Vec::new(),
+            max_completion_tokens: None,
+            stream_options: None,
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -855,9 +940,9 @@ mod tests {
 
         let format = req.response_format.unwrap();
         assert_eq!(format.format_type, "json_schema");
-        assert_eq!(format.json_schema.schema, schema);
-        assert!(format.json_schema.strict);
-        assert_eq!(format.json_schema.name, "response");
+        assert_eq!(format.json_schema.as_ref().unwrap().schema, schema);
+        assert!(format.json_schema.as_ref().unwrap().strict);
+        assert_eq!(format.json_schema.as_ref().unwrap().name, "response");
     }
 
     #[test]
@@ -882,6 +967,8 @@ mod tests {
             top_p: None,
             seed: None,
             stop: Vec::new(),
+            max_completion_tokens: None,
+            stream_options: None,
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -920,6 +1007,8 @@ mod tests {
             top_p: None,
             seed: None,
             stop: Vec::new(),
+            max_completion_tokens: None,
+            stream_options: None,
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -955,6 +1044,8 @@ mod tests {
             top_p: None,
             seed: None,
             stop: Vec::new(),
+            max_completion_tokens: None,
+            stream_options: None,
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -1082,6 +1173,8 @@ mod tests {
             top_p: None,
             seed: None,
             stop: Vec::new(),
+            max_completion_tokens: None,
+            stream_options: None,
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -1117,6 +1210,8 @@ mod tests {
             top_p: None,
             seed: None,
             stop: Vec::new(),
+            max_completion_tokens: None,
+            stream_options: None,
             response_format: None,
             tools: Vec::new(),
             stream: false,
@@ -1174,12 +1269,13 @@ mod tests {
             }],
             usage: Some(OpenAiUsage { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 }),
         });
+        assert!(events.is_empty(), "Done waits for the end of the stream");
         assert_eq!(
-            events,
-            vec![StreamEvent::Done {
+            decoder.finish(true),
+            Some(StreamEvent::Done {
                 stop_reason: StopReason::EndTurn,
                 usage: Usage { input_tokens: 3, output_tokens: 1 },
-            }]
+            })
         );
     }
 
@@ -1243,7 +1339,7 @@ mod tests {
     }
 
     async fn render_to_string(events: Vec<StreamEvent>, model: &str) -> String {
-        let mut stream = render_stream(events_stream(events), model.to_string());
+        let mut stream = render_stream(events_stream(events), model.to_string(), false);
         let mut out = String::new();
         while let Some(item) = stream.next().await {
             out.push_str(std::str::from_utf8(&item.unwrap()).unwrap());
@@ -1348,5 +1444,118 @@ mod tests {
         assert!(!obj.contains_key("top_p"));
         assert!(!obj.contains_key("seed"));
         assert!(!obj.contains_key("stop"));
+    }
+
+    #[test]
+    fn decoder_takes_usage_from_the_chunk_after_finish_reason() {
+        // OpenAI with `stream_options.include_usage`: the finishing chunk has
+        // no usage; one more chunk, with no choices, carries it.
+        let mut decoder = OpenAiStreamDecoder::default();
+        let chunk = |v: serde_json::Value| serde_json::from_value::<OpenAiStreamChunk>(v).unwrap();
+        decoder.decode(chunk(json!({"choices": [{"delta": {"content": "hi"}}]})));
+        assert!(decoder.decode(chunk(json!({"choices": [{"delta": {}, "finish_reason": "length"}]}))).is_empty());
+        assert!(
+            decoder
+                .decode(chunk(
+                    json!({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}})
+                ))
+                .is_empty()
+        );
+        assert_eq!(
+            decoder.finish(true),
+            Some(StreamEvent::Done {
+                stop_reason: StopReason::MaxTokens,
+                usage: Usage { input_tokens: 7, output_tokens: 2 },
+            })
+        );
+    }
+
+    #[test]
+    fn decoder_tells_a_cut_off_stream_from_a_finished_one() {
+        let chunk = |v: serde_json::Value| serde_json::from_value::<OpenAiStreamChunk>(v).unwrap();
+        // Closed mid-reply, with neither `finish_reason` nor `[DONE]`.
+        let mut decoder = OpenAiStreamDecoder::default();
+        decoder.decode(chunk(json!({"choices": [{"delta": {"content": "half a"}}]})));
+        assert_eq!(decoder.finish(false), None);
+        // A `finish_reason` without `[DONE]` still finished.
+        let mut decoder = OpenAiStreamDecoder::default();
+        decoder.decode(chunk(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})));
+        assert!(matches!(decoder.finish(false), Some(StreamEvent::Done { stop_reason: StopReason::EndTurn, .. })));
+        // `[DONE]` without a `finish_reason` did too.
+        let mut decoder = OpenAiStreamDecoder::default();
+        assert!(matches!(decoder.finish(true), Some(StreamEvent::Done { stop_reason: StopReason::Other, .. })));
+    }
+
+    #[test]
+    fn streamed_outbound_requests_ask_for_usage() {
+        let mut req = chat_request(None);
+        req.stream = true;
+        let body = serde_json::to_value(OpenAiChatRequest::from(&req)).unwrap();
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+        req.stream = false;
+        let body = serde_json::to_value(OpenAiChatRequest::from(&req)).unwrap();
+        assert!(body.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn inbound_json_mode_and_max_completion_tokens_are_accepted() {
+        let req: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"},
+            "max_completion_tokens": 256,
+        }))
+        .expect("JSON mode is a valid request");
+        let chat = ChatRequest::from(req);
+        assert_eq!(chat.output_schema, None);
+        assert_eq!(chat.max_tokens, Some(256));
+        // `max_completion_tokens` is never sent upstream; `max_tokens` is.
+        let body = serde_json::to_value(OpenAiChatRequest::from(&chat)).unwrap();
+        assert_eq!(body["max_tokens"], 256);
+        assert!(body.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn inbound_developer_and_repeated_system_messages_all_become_the_system_prompt() {
+        let req: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "developer", "content": "Answer in French."},
+                {"role": "user", "content": "hi"},
+            ],
+        }))
+        .unwrap();
+        let chat = ChatRequest::from(req);
+        assert_eq!(chat.system.as_deref(), Some("Be brief.\n\nAnswer in French."));
+        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.messages[0].role, Role::User);
+    }
+
+    #[tokio::test]
+    async fn rendered_stream_sends_a_usage_chunk_only_when_asked() {
+        let events = || {
+            vec![
+                StreamEvent::TextDelta { text: "hi".to_string() },
+                StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: Usage { input_tokens: 5, output_tokens: 1 },
+                },
+            ]
+        };
+        let collect = |include_usage: bool| async move {
+            let mut stream = render_stream(events_stream(events()), "m".to_string(), include_usage);
+            let mut out = String::new();
+            while let Some(item) = stream.next().await {
+                out.push_str(std::str::from_utf8(&item.unwrap()).unwrap());
+            }
+            out
+        };
+        let with = collect(true).await;
+        assert!(with.contains(r#""choices":[]"#), "{with}");
+        assert!(with.contains(r#""prompt_tokens":5"#), "{with}");
+        assert!(with.trim_end().ends_with("data: [DONE]"));
+        let without = collect(false).await;
+        assert!(!without.contains("prompt_tokens"), "{without}");
     }
 }
