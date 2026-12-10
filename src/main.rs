@@ -15,6 +15,7 @@ mod router;
 mod server;
 mod speed;
 mod spend;
+mod stats;
 mod tui;
 mod upstream_status;
 mod watch;
@@ -150,6 +151,22 @@ async fn main() -> anyhow::Result<()> {
         None => compliance::Compliance::disabled(),
     };
 
+    // The dashboard's cost and latency views start from the request log, so
+    // they survive a restart. Read in the background: a long log shouldn't
+    // hold up startup.
+    let stats = Arc::new(stats::RequestStats::default());
+    if config.logging.enabled {
+        let started_ms = logging::LogEntry::now_ms();
+        let (stats, router, path) = (stats.clone(), model_router.clone(), config.logging.path.clone());
+        tokio::task::spawn_blocking(move || {
+            let cost = |p: &str, m: &str, u: &canonical::Usage| router.request_cost(p, m, u);
+            match stats.seed_from_log(Path::new(&path), started_ms, cost) {
+                Ok(n) => tracing::info!("dashboard stats: read {n} recent requests from {path}"),
+                Err(err) => tracing::warn!("dashboard stats: reading {path}: {err}"),
+            }
+        });
+    }
+
     let plugin_registry = Arc::new(plugins::PluginRegistry::from_config(&config));
     let classifier_registry = Arc::new(classifiers::ClassifierRegistry::from_config(&config)?);
     let response_classifier_registry = Arc::new(classifiers::ResponseClassifierRegistry::from_config(&config));
@@ -194,6 +211,7 @@ async fn main() -> anyhow::Result<()> {
             decisions,
             compliance: Arc::new(compliance),
             upstream_status,
+            stats,
         },
         config.server.dashboard,
     );
