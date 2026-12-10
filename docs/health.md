@@ -41,6 +41,12 @@ that many times. Each retry avoids what failed: just that provider/model for
 retired Cloudflare model fails over to another Cloudflare model, while a down
 Ollama skips every Ollama model. Set `0` to fail fast.
 
+When every upstream the rules could pick has failed, the client gets the last
+upstream's own reply (its status and error body, or a `502` if it couldn't be
+reached), not a `400` "no provider configured". A streamed request that gets
+no response headers within `request_timeout_secs` counts as timed out and
+fails over too; once a stream has opened, it isn't bounded.
+
 ## Routing on measured performance
 
 - The `latency` rule uses each upstream's measured average latency (an EWMA

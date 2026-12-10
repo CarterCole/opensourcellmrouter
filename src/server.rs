@@ -1162,6 +1162,29 @@ async fn send_with_timeout(
     }
 }
 
+/// Opens a stream from `provider`, giving up after `timeout` if it hasn't
+/// answered (sent its response headers) by then, so a hung upstream fails
+/// over like a non-streamed one instead of holding the request for the HTTP
+/// client's 10-minute read timeout. The stream itself, once open, isn't
+/// bounded: it may run as long as it keeps sending.
+async fn open_stream_with_timeout(
+    provider: &Provider,
+    client: &reqwest::Client,
+    req: &ChatRequest,
+    timeout: Option<Duration>,
+    fwd: &ForwardHeaders,
+) -> anyhow::Result<crate::provider::ChunkStream> {
+    match timeout {
+        Some(t) => match tokio::time::timeout(t, provider.send_streaming(client, req, fwd)).await {
+            Ok(result) => result,
+            Err(_) => {
+                Err(anyhow::anyhow!("provider '{}' didn't start its stream within {}s", provider.name, t.as_secs()))
+            }
+        },
+        None => provider.send_streaming(client, req, fwd).await,
+    }
+}
+
 /// Decrements `in_flight` when dropped. Used as a RAII guard in `dispatch`
 /// so the counter stays accurate even when the function returns early via `?`.
 struct InFlightGuard(Arc<AtomicU64>);
@@ -1330,13 +1353,27 @@ fn note_failure(state: &AppState, provider: &str, model: &str, err: &anyhow::Err
     state.router.health().record_failure(provider, model, kind, &format!("{err:#}"))
 }
 
-/// Adds a failed upstream to what a failover re-route must avoid.
-fn avoid_failed(avoid: &mut crate::router::Avoid, kind: crate::health::FailureKind, provider: &str, model: &str) {
+/// Adds a failed upstream to what a failover re-route must avoid, and says
+/// whether routing still has an upstream to re-route to. When it hasn't, the
+/// caller gives up with this failure: the client should see what the last
+/// upstream said (a 5xx, or a refused connection's 502), not a 400 "no
+/// provider configured" from a re-route with nowhere left to go.
+#[allow(clippy::too_many_arguments)]
+fn avoid_failed(
+    state: &AppState,
+    route_model: &str,
+    req: &ChatRequest,
+    avoid: &mut crate::router::Avoid,
+    kind: crate::health::FailureKind,
+    provider: &str,
+    model: &str,
+) -> bool {
     if kind.whole_provider() {
         avoid.providers.push(provider.to_string());
     } else {
         avoid.upstreams.push((provider.to_string(), model.to_string()));
     }
+    state.router.resolve_avoiding(route_model, &req.tags, &req.routes, &req.needed_capabilities(), avoid).is_some()
 }
 
 /// Records how a finished request was classified, once per request:
@@ -1602,14 +1639,14 @@ async fn run_pipeline(
 
                         let can_fail_over = req.forced_provider.is_none()
                             && kind.should_fail_over()
-                            && attempts < state.failover_attempts;
+                            && attempts < state.failover_attempts
+                            && avoid_failed(state, &route_model, req, &mut avoid, kind, provider_name, sent_model);
                         if can_fail_over {
                             attempts += 1;
                             tracing::warn!(
                                 "upstream {provider_name}/{sent_model} failed ({err:#}); failing over ({attempts}/{} attempts used)",
                                 state.failover_attempts
                             );
-                            avoid_failed(&mut avoid, kind, provider_name, sent_model);
                             continue;
                         }
                         return Err(ApiError::Upstream(err));
@@ -1857,7 +1894,10 @@ async fn dispatch_stream(
         let send_span = tracing::info_span!("provider.send", provider = %provider_name, model = %sent_model);
         state.router.health().begin_attempt(&provider_name, &sent_model);
         let attempt_started = Instant::now();
-        match provider.send_streaming(&state.client, &req, &fwd).instrument(send_span).await {
+        match open_stream_with_timeout(provider, &state.client, &req, state.request_timeout, &fwd)
+            .instrument(send_span)
+            .await
+        {
             Ok(s) => {
                 // The stream opened: as healthy as a streamed upstream can be
                 // shown to be before its first byte. Latency is time to open.
@@ -1867,13 +1907,16 @@ async fn dispatch_stream(
             Err(e) => {
                 record_metrics(&provider_name, &sent_model, &requested_model, started.elapsed(), None, true);
                 let kind = note_failure(&state, &provider_name, &sent_model, &e);
-                if req.forced_provider.is_none() && kind.should_fail_over() && attempts < state.failover_attempts {
+                if req.forced_provider.is_none()
+                    && kind.should_fail_over()
+                    && attempts < state.failover_attempts
+                    && avoid_failed(&state, &route_model, &req, &mut avoid, kind, &provider_name, &sent_model)
+                {
                     attempts += 1;
                     tracing::warn!(
                         "upstream {provider_name}/{sent_model} failed ({e:#}); failing over ({attempts}/{} attempts used)",
                         state.failover_attempts
                     );
-                    avoid_failed(&mut avoid, kind, &provider_name, &sent_model);
                     continue;
                 }
                 break Err(ApiError::Upstream(e));
@@ -4461,3 +4504,7 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
+
+#[cfg(test)]
+#[path = "server_failover_tests.rs"]
+mod failover_tests;
