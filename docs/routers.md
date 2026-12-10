@@ -224,7 +224,8 @@ otherwise informational):
 ## Runtime failover
 
 After an upstream errors (connection failure, a non-2xx reply other than
-400/413/422, or the `request_timeout_secs` deadline), the router walks the
+400/413/422, or the `request_timeout_secs` deadline, which for a stream is
+the deadline for it to open), the router walks the
 rule chain again avoiding what failed, up to `[server] failover_attempts`
 extra tries (default `2`; `0` fails fast). It avoids just that
 provider/model, or the whole provider if it couldn't be reached or rejected
@@ -233,7 +234,8 @@ providers that weren't loaded (a missing API key), and models lacking a
 needed capability. See [health.md](health.md). Requests a plugin routed via
 `forced_provider` never fail over, and streaming requests only fail over
 before the first byte is sent. A stream that dies mid-response is not
-retried.
+retried. Once nothing is left to try, the client gets the last upstream's
+error rather than "no provider configured".
 
 ## Config validation
 
