@@ -307,6 +307,8 @@ port      = 8090
 
 The feed emits four event types per request — `start`, `classified`, `routed`, and `complete` — so you see classifier tags and routing decisions appear in real time, before the response arrives.
 
+Above the feed, **Cost & latency** covers the last hour, 6 hours, day or week: spend, requests, failures, tokens and latency percentiles; spend over time stacked by provider; p50/p95 latency over time; and a table per provider and model with spend, p50/p95 latency and p50/p95 time to first token (streamed requests). Spend is priced from each request's token usage at the configured prices (`cost_per_1m_tokens`, or a model's discovered prices), the same as key budgets. With `[logging] enabled = true` the router reads the last week of the request log at startup, so the views survive a restart; without it they cover what it has served since it started. The same numbers are JSON at `GET /dashboard/stats?window=1h|6h|24h|7d`.
+
 ### Terminal TUI
 
 ```bash

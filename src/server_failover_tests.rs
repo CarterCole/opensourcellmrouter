@@ -145,6 +145,7 @@ async fn router(setup: Setup) -> Router {
         decisions: None,
         compliance: Arc::default(),
         upstream_status: Arc::default(),
+        stats: Arc::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());

@@ -85,6 +85,9 @@ pub struct AppState {
     /// What upstreams that serve `llm-upstream-status` last said they were
     /// doing, for `GET /dashboard/upstreams` — see [`crate::upstream_status`].
     pub upstream_status: Arc<crate::upstream_status::UpstreamStatus>,
+    /// Spend and latency over recent requests, for `GET /dashboard/stats` —
+    /// see [`crate::stats`].
+    pub stats: Arc<crate::stats::RequestStats>,
 }
 
 /// Resolved target for the `POST /v1/decisions` passthrough: the Gemini base
@@ -130,7 +133,8 @@ pub fn build_app(state: AppState, dashboard: bool) -> AxumRouter {
         protected = protected
             .route("/dashboard", get(dashboard_page))
             .route("/dashboard/events", get(dashboard_events))
-            .route("/dashboard/upstreams", get(dashboard_upstreams));
+            .route("/dashboard/upstreams", get(dashboard_upstreams))
+            .route("/dashboard/stats", get(dashboard_stats));
     }
 
     let protected = protected.route_layer(middleware::from_fn_with_state(state.clone(), authorize));
@@ -993,6 +997,26 @@ async fn dashboard_upstreams(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+/// Spend and latency over a recent window (`?window=1h|6h|24h|7d`, default
+/// `24h`): totals, a time series, and a row per provider and model — see
+/// [`crate::stats`].
+async fn dashboard_stats(
+    State(state): State<AppState>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let query = query.unwrap_or_default();
+    let window = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == "window")
+        .map_or("24h", |(_, v)| v);
+    state
+        .stats
+        .summary(window, LogEntry::now_ms())
+        .map(Json)
+        .ok_or_else(|| ApiError::BadRequest(format!("unknown window '{window}': use 1h, 6h, 24h or 7d")))
+}
+
 /// Error type for the request handlers.
 enum ApiError {
     NoProvider(String),
@@ -1253,6 +1277,7 @@ fn broadcast(state: &AppState, event: &RouterEvent) {
     if let RouterEvent::Complete { entry, .. } = event {
         record_classification(entry);
         record_spend(state, entry);
+        state.stats.record(crate::stats::Sample::new(entry, |p, m, u| state.router.request_cost(p, m, u)));
         if let Some(logger) = &state.logger {
             logger.log_event(&line);
         }
@@ -2412,6 +2437,7 @@ mod tests {
             decisions: None,
             compliance: Arc::new(compliance),
             upstream_status: Arc::default(),
+            stats: Arc::default(),
         };
         (build_app(state, true), logged)
     }
@@ -2655,6 +2681,7 @@ mod tests {
             decisions: None,
             compliance: Arc::default(),
             upstream_status: Arc::default(),
+            stats: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
         let client = reqwest::Client::new();
@@ -2743,6 +2770,7 @@ mod tests {
             decisions: None,
             compliance: Arc::default(),
             upstream_status: Arc::default(),
+            stats: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
         let client = reqwest::Client::new();
@@ -2835,6 +2863,7 @@ mod tests {
             decisions: None,
             compliance: Arc::default(),
             upstream_status: Arc::default(),
+            stats: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
         let client = reqwest::Client::new();
@@ -2929,6 +2958,7 @@ mod tests {
             decisions: None,
             compliance: Arc::default(),
             upstream_status: Arc::default(),
+            stats: Arc::default(),
         };
         (serve(build_app(state, false)).await, runtime, logged)
     }
@@ -3072,6 +3102,7 @@ mod tests {
             decisions: None,
             compliance: Arc::default(),
             upstream_status: Arc::default(),
+            stats: Arc::default(),
         };
         let router = serve(build_app(state, false)).await;
 
@@ -3248,6 +3279,7 @@ mod tests {
             decisions: None,
             compliance: Arc::default(),
             upstream_status: Arc::default(),
+            stats: Arc::default(),
         };
         serve_on_random_port(build_app(state, false)).await
     }
@@ -3626,6 +3658,7 @@ mod tests {
             decisions: None,
             compliance: Arc::default(),
             upstream_status: Arc::default(),
+            stats: Arc::default(),
         }
     }
 
@@ -3838,6 +3871,7 @@ mod tests {
             decisions: None,
             compliance: Arc::default(),
             upstream_status: Arc::default(),
+            stats: Arc::default(),
         };
         (build_app(state, true), spend)
     }
@@ -4033,6 +4067,8 @@ mod tests {
             ("GET", "/dashboard/upstreams", "secret-LT", StatusCode::FORBIDDEN),
             ("GET", "/dashboard/upstreams", "secret-FREE", StatusCode::OK),
             ("GET", "/dashboard/upstreams", "wrong", StatusCode::UNAUTHORIZED),
+            ("GET", "/dashboard/stats", "secret-LT", StatusCode::FORBIDDEN),
+            ("GET", "/dashboard/stats", "secret-FREE", StatusCode::OK),
         ] {
             let request = Request::builder()
                 .method(method)
