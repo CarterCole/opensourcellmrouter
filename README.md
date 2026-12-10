@@ -368,7 +368,7 @@ enabled = true
 | Plugins | [`docs/plugins.md`](docs/plugins.md) |
 | Pipeline overview | [`docs/README.md`](docs/README.md) |
 | Examples | [`docs/examples.md`](docs/examples.md) |
-| Coding agents (Claude Code, Copilot CLI, Codex) | [`docs/coding-agents.md`](docs/coding-agents.md) |
+| Coding agents (Claude Code, Codex, Copilot CLI, Aider, opencode, Continue, Cline, Zed) | [`docs/coding-agents.md`](docs/coding-agents.md) |
 | Upstream health, failover, load balancing | [`docs/health.md`](docs/health.md) |
 | Upstream queues, loaded models, model swaps (`llm-upstream-status`) | [`docs/upstream-status.md`](docs/upstream-status.md) |
 | Models as kbm structured data (`/v1/models.jsonld`, `[models]`) | [`docs/models.md`](docs/models.md) |
