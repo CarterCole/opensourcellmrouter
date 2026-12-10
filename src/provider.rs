@@ -286,6 +286,7 @@ impl Provider {
             return Err(ProviderHttpError { provider: self.name.clone(), status: status.as_u16(), body: text }.into());
         }
 
+        let name = self.name.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
             let mut decoder = openai::OpenAiStreamDecoder::default();
@@ -303,8 +304,12 @@ impl Provider {
                 buf.extend_from_slice(&bytes);
 
                 for line in drain_lines(&mut buf) {
-                    let Some(data) = line.strip_prefix("data: ") else { continue };
+                    // SSE allows `data:` with or without the space.
+                    let Some(data) = line.strip_prefix("data:").map(str::trim_start) else { continue };
                     if data == "[DONE]" {
+                        if let Some(done) = decoder.finish(true) {
+                            tx.send(Ok(done)).await.ok();
+                        }
                         return;
                     }
 
@@ -323,6 +328,14 @@ impl Provider {
                     }
                 }
             }
+
+            // The connection closed without `[DONE]`: a stream that finished
+            // (some servers never send `[DONE]`) still ends with `Done`; one
+            // that was cut off mid-reply is an error, not a short success.
+            let last = decoder
+                .finish(false)
+                .ok_or_else(|| anyhow::anyhow!("provider '{name}' ended its stream before finishing its reply"));
+            tx.send(last).await.ok();
         });
 
         Ok(ReceiverStream::new(rx))
@@ -388,8 +401,9 @@ impl Provider {
     }
 
     /// Translates Ollama's NDJSON streaming format into canonical
-    /// [`StreamEvent`]s. Ollama doesn't stream tool-call deltas today, so
-    /// this only ever emits `TextDelta`/`Done`.
+    /// [`StreamEvent`]s via [`ollama::OllamaStreamDecoder`], tool calls
+    /// included. A stream that closes before its `"done": true` chunk ends
+    /// with an `Err`.
     async fn stream_ollama(&self, client: &Client, req: &ChatRequest) -> anyhow::Result<ChunkStream> {
         let body = ollama::OllamaChatRequest::from(req);
         let url = format!("{}/api/chat", self.base_url);
@@ -412,7 +426,9 @@ impl Provider {
 
         let (tx, rx) = tokio::sync::mpsc::channel(64);
 
+        let name = self.name.clone();
         tokio::spawn(async move {
+            let mut decoder = ollama::OllamaStreamDecoder::default();
             let mut byte_stream = resp.bytes_stream();
             let mut buf = Vec::new();
 
@@ -439,26 +455,19 @@ impl Provider {
                         }
                     };
 
-                    if !chunk_resp.message.content.is_empty() {
-                        let event = StreamEvent::TextDelta { text: chunk_resp.message.content };
+                    for event in decoder.decode(chunk_resp) {
                         if tx.send(Ok(event)).await.is_err() {
                             return;
                         }
                     }
-
-                    if chunk_resp.done {
-                        let event = StreamEvent::Done {
-                            stop_reason: crate::canonical::StopReason::EndTurn,
-                            usage: crate::canonical::Usage {
-                                input_tokens: chunk_resp.prompt_eval_count,
-                                output_tokens: chunk_resp.eval_count,
-                            },
-                        };
-                        tx.send(Ok(event)).await.ok();
+                    if decoder.is_done() {
                         return;
                     }
                 }
             }
+
+            // Closed before the `"done": true` chunk: the reply was cut off.
+            tx.send(Err(anyhow::anyhow!("provider '{name}' ended its stream before its final chunk"))).await.ok();
         });
 
         Ok(ReceiverStream::new(rx))
@@ -802,6 +811,7 @@ impl Provider {
             return Err(ProviderHttpError { provider: self.name.clone(), status: status.as_u16(), body: text }.into());
         }
 
+        let name = self.name.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
             let mut decoder = google::GeminiStreamDecoder::default();
@@ -817,7 +827,7 @@ impl Provider {
                 };
                 buf.extend_from_slice(&bytes);
                 for line in drain_lines(&mut buf) {
-                    let Some(data) = line.strip_prefix("data: ") else { continue };
+                    let Some(data) = line.strip_prefix("data:").map(str::trim_start) else { continue };
                     let chunk_resp: google::GeminiResponse = match serde_json::from_str(data) {
                         Ok(r) => r,
                         Err(e) => {
@@ -833,6 +843,9 @@ impl Provider {
                     }
                 }
             }
+
+            // Closed before a `finishReason`: the reply was cut off.
+            tx.send(Err(anyhow::anyhow!("provider '{name}' ended its stream before finishing its reply"))).await.ok();
         });
         Ok(ReceiverStream::new(rx))
     }

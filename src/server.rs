@@ -1054,6 +1054,26 @@ enum ApiError {
     },
 }
 
+impl ApiError {
+    /// How this error reads in the request log and on the dashboard.
+    fn log_message(&self) -> String {
+        match self {
+            ApiError::NoProvider(model) => format!("no provider configured for model '{model}'"),
+            ApiError::Upstream(err) => format!("{err:#}"),
+            ApiError::Plugin(id, err) => format!("plugin '{id}' failed: {err:#}"),
+            ApiError::NoResponse => "pipeline stopped without producing a response".to_string(),
+            ApiError::Unauthorized => "missing or invalid API key or token".to_string(),
+            ApiError::UnknownHost => "unknown host".to_string(),
+            ApiError::Feedback(_, message) | ApiError::BadRequest(message) | ApiError::Forbidden(message) => {
+                message.clone()
+            }
+            ApiError::RateLimited { retry_after_secs } => format!("rate limited; retry after {retry_after_secs}s"),
+            ApiError::BudgetSpent { key, .. } => format!("key '{key}' has spent its budget"),
+            ApiError::DailyBudgetSpent { key, .. } => format!("key '{key}' has spent its daily budget"),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if let ApiError::DailyBudgetSpent { key, spent, budget, resets_at, retry_after_secs } = self {
@@ -1117,8 +1137,10 @@ impl IntoResponse for ApiError {
             ApiError::NoProvider(model) => {
                 (StatusCode::BAD_REQUEST, format!("no provider configured for model '{model}'"))
             }
-            ApiError::Upstream(err) => (StatusCode::BAD_GATEWAY, err.to_string()),
-            ApiError::Plugin(id, err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("plugin '{id}' failed: {err}")),
+            // `{:#}` keeps the cause: "calling provider 'x': connection refused",
+            // not just "calling provider 'x'".
+            ApiError::Upstream(err) => (StatusCode::BAD_GATEWAY, format!("{err:#}")),
+            ApiError::Plugin(id, err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("plugin '{id}' failed: {err:#}")),
             ApiError::NoResponse => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "pipeline stopped without producing a response".to_string())
             }
@@ -1161,6 +1183,29 @@ async fn send_with_timeout(
             Err(_) => Err(anyhow::anyhow!("provider '{}' timed out after {}s", provider.name, t.as_secs())),
         },
         None => provider.send(client, req, fwd).await,
+    }
+}
+
+/// Opens a stream from `provider`, giving up after `timeout` if it hasn't
+/// answered (sent its response headers) by then, so a hung upstream fails
+/// over like a non-streamed one instead of holding the request for the HTTP
+/// client's 10-minute read timeout. The stream itself, once open, isn't
+/// bounded: it may run as long as it keeps sending.
+async fn open_stream_with_timeout(
+    provider: &Provider,
+    client: &reqwest::Client,
+    req: &ChatRequest,
+    timeout: Option<Duration>,
+    fwd: &ForwardHeaders,
+) -> anyhow::Result<crate::provider::ChunkStream> {
+    match timeout {
+        Some(t) => match tokio::time::timeout(t, provider.send_streaming(client, req, fwd)).await {
+            Ok(result) => result,
+            Err(_) => {
+                Err(anyhow::anyhow!("provider '{}' didn't start its stream within {}s", provider.name, t.as_secs()))
+            }
+        },
+        None => provider.send_streaming(client, req, fwd).await,
     }
 }
 
@@ -1333,13 +1378,27 @@ fn note_failure(state: &AppState, provider: &str, model: &str, err: &anyhow::Err
     state.router.health().record_failure(provider, model, kind, &format!("{err:#}"))
 }
 
-/// Adds a failed upstream to what a failover re-route must avoid.
-fn avoid_failed(avoid: &mut crate::router::Avoid, kind: crate::health::FailureKind, provider: &str, model: &str) {
+/// Adds a failed upstream to what a failover re-route must avoid, and says
+/// whether routing still has an upstream to re-route to. When it hasn't, the
+/// caller gives up with this failure: the client should see what the last
+/// upstream said (a 5xx, or a refused connection's 502), not a 400 "no
+/// provider configured" from a re-route with nowhere left to go.
+#[allow(clippy::too_many_arguments)]
+fn avoid_failed(
+    state: &AppState,
+    route_model: &str,
+    req: &ChatRequest,
+    avoid: &mut crate::router::Avoid,
+    kind: crate::health::FailureKind,
+    provider: &str,
+    model: &str,
+) -> bool {
     if kind.whole_provider() {
         avoid.providers.push(provider.to_string());
     } else {
         avoid.upstreams.push((provider.to_string(), model.to_string()));
     }
+    state.router.resolve_avoiding(route_model, &req.tags, &req.routes, &req.needed_capabilities(), avoid).is_some()
 }
 
 /// Records how a finished request was classified, once per request:
@@ -1434,24 +1493,111 @@ async fn dispatch(
 
     broadcast(state, &RouterEvent::Start { id, ts_ms: LogEntry::now_ms(), model: requested_model.clone(), in_flight });
 
-    let resolved_plugins = state.plugins.resolve(&req);
-    let mut resp: Option<ChatResponse> = None;
-    let mut active_plugins: Vec<String> = Vec::new();
-    let mut sent_model = req.model.clone();
-    let mut provider_name = "plugin".to_string();
-    let mut honored_params = Vec::new();
+    let mut progress = Progress {
+        provider: "plugin".to_string(),
+        sent_model: req.model.clone(),
+        plugins: Vec::new(),
+        honored_params: Vec::new(),
+    };
+    let result = run_pipeline(state, &mut req, id, &fwd, &caller, &requested_model, started, &mut progress)
+        .await
+        .and_then(|resp| resp.ok_or(ApiError::NoResponse));
 
-    if run_stage(&resolved_plugins, &state.client, Stage::Start, &mut req, &mut resp, &mut active_plugins).await?
+    // Every request ends with exactly one `Complete`, whichever way it
+    // ended, so the log has it and the dashboard stops showing it in flight.
+    let duration = started.elapsed();
+    let (response, error) = match &result {
+        Ok(resp) => {
+            record_metrics(
+                &progress.provider,
+                &progress.sent_model,
+                &requested_model,
+                duration,
+                Some(&resp.usage),
+                false,
+            );
+            (Some(resp.clone()), None)
+        }
+        Err(err) => (None, Some(err.log_message())),
+    };
+    let request_tags = req.tags.clone();
+    let routes = req.routes.clone();
+    broadcast(
+        state,
+        &RouterEvent::Complete {
+            id,
+            entry: LogEntry {
+                ts_ms: LogEntry::now_ms(),
+                client,
+                provider: progress.provider.clone(),
+                requested_model,
+                sent_model: progress.sent_model.clone(),
+                duration_ms: duration.as_millis() as u64,
+                tags: req.tags,
+                routes: req.routes,
+                plugins: progress.plugins,
+                system: req.system,
+                messages: req.messages,
+                response,
+                error,
+                trace_id: current_trace_id(),
+                usage: None,
+                ttft_ms: None,
+                tokens_per_sec: None,
+            },
+        },
+    );
+
+    result.map(|response| DispatchOutcome {
+        response,
+        request_tags,
+        provider: progress.provider,
+        model: progress.sent_model,
+        routes,
+        honored_params: progress.honored_params,
+    })
+}
+
+/// What [`run_pipeline`] has found out about a request so far, kept by
+/// [`dispatch`] for the log entry however the pipeline ends.
+struct Progress {
+    /// The provider last tried (`"plugin"` until one is).
+    provider: String,
+    /// The model sent to it.
+    sent_model: String,
+    /// Plugins that changed the request or response.
+    plugins: Vec<String>,
+    honored_params: Vec<&'static str>,
+}
+
+/// The pipeline [`dispatch`] runs: plugins, classifiers, routing with
+/// failover, the upstream call and response classifiers. `Ok(None)` when a
+/// plugin stopped the pipeline without answering.
+#[allow(clippy::too_many_arguments)]
+async fn run_pipeline(
+    state: &AppState,
+    req: &mut ChatRequest,
+    id: u64,
+    fwd: &ForwardHeaders,
+    caller: &Caller,
+    requested_model: &str,
+    started: Instant,
+    progress: &mut Progress,
+) -> Result<Option<ChatResponse>, ApiError> {
+    let resolved_plugins = state.plugins.resolve(req);
+    let mut resp: Option<ChatResponse> = None;
+
+    if run_stage(&resolved_plugins, &state.client, Stage::Start, req, &mut resp, &mut progress.plugins).await?
         == Flow::Continue
     {
-        let classified = state.classifiers.classify(&req).await;
+        let classified = state.classifiers.classify(req).await;
         req.tags = classified.tags;
         req.routes = classified.routes;
         tracing::Span::current().record("tags", format!("{:?}", req.tags));
         broadcast(state, &RouterEvent::Classified { id, ts_ms: LogEntry::now_ms(), tags: req.tags.clone() });
 
         let routing_flow =
-            run_stage(&resolved_plugins, &state.client, Stage::PreRouting, &mut req, &mut resp, &mut active_plugins)
+            run_stage(&resolved_plugins, &state.client, Stage::PreRouting, req, &mut resp, &mut progress.plugins)
                 .await?;
 
         if routing_flow == Flow::Continue && resp.is_none() {
@@ -1463,12 +1609,12 @@ async fn dispatch(
             // (or the client's `x-router-provider`, or its key's single
             // provider) chose it deliberately.
             let route_model = req.model.clone();
-            let mut avoid = key_avoid(state, &caller);
+            let mut avoid = key_avoid(state, caller);
             let mut attempts: u32 = 0;
             loop {
                 let (provider, target_model) = match &req.forced_provider {
                     Some(name) => {
-                        check_key_provider(&caller, name)?;
+                        check_key_provider(caller, name)?;
                         let provider =
                             state.router.provider(name).ok_or_else(|| ApiError::NoProvider(route_model.clone()))?;
                         (provider, route_model.clone())
@@ -1476,14 +1622,15 @@ async fn dispatch(
                     None => state
                         .router
                         .resolve_avoiding(&route_model, &req.tags, &req.routes, &req.needed_capabilities(), &avoid)
-                        .ok_or_else(|| no_provider(state, &route_model, &req, &avoid, &requested_model, started))?,
+                        .ok_or_else(|| no_provider(state, &route_model, req, &avoid, requested_model, started))?,
                 };
 
-                sent_model = target_model.clone();
-                provider_name = provider.name.clone();
-                honored_params = req.honored_params(provider.format);
-                tracing::Span::current().record("provider", &provider_name);
-                tracing::Span::current().record("model", &sent_model);
+                progress.sent_model = target_model.clone();
+                progress.provider = provider.name.clone();
+                progress.honored_params = req.honored_params(provider.format);
+                let (provider_name, sent_model) = (&progress.provider, &progress.sent_model);
+                tracing::Span::current().record("provider", provider_name);
+                tracing::Span::current().record("model", sent_model);
                 broadcast(
                     state,
                     &RouterEvent::Routed {
@@ -1496,64 +1643,37 @@ async fn dispatch(
                 req.model = target_model;
 
                 let send_span = tracing::info_span!("provider.send", provider = %provider_name, model = %sent_model);
-                state.router.health().begin_attempt(&provider_name, &sent_model);
+                state.router.health().begin_attempt(provider_name, sent_model);
                 let attempt_started = Instant::now();
-                let result = send_with_timeout(provider, &state.client, &req, state.request_timeout, &fwd)
+                let result = send_with_timeout(provider, &state.client, req, state.request_timeout, fwd)
                     .instrument(send_span)
                     .await;
                 match result {
                     Ok(r) => {
-                        state.router.health().record_success(&provider_name, &sent_model, attempt_started.elapsed());
+                        state.router.health().record_success(provider_name, sent_model, attempt_started.elapsed());
                         provider.limits().note_tokens(
-                            &sent_model,
+                            sent_model,
                             u64::from(r.usage.input_tokens) + u64::from(r.usage.output_tokens),
                         );
                         resp = Some(r);
                         break;
                     }
                     Err(err) => {
-                        record_metrics(&provider_name, &sent_model, &requested_model, started.elapsed(), None, true);
-                        let kind = note_failure(state, &provider_name, &sent_model, &err);
+                        record_metrics(provider_name, sent_model, requested_model, started.elapsed(), None, true);
+                        let kind = note_failure(state, provider_name, sent_model, &err);
 
                         let can_fail_over = req.forced_provider.is_none()
                             && kind.should_fail_over()
-                            && attempts < state.failover_attempts;
+                            && attempts < state.failover_attempts
+                            && avoid_failed(state, &route_model, req, &mut avoid, kind, provider_name, sent_model);
                         if can_fail_over {
                             attempts += 1;
                             tracing::warn!(
                                 "upstream {provider_name}/{sent_model} failed ({err:#}); failing over ({attempts}/{} attempts used)",
                                 state.failover_attempts
                             );
-                            avoid_failed(&mut avoid, kind, &provider_name, &sent_model);
                             continue;
                         }
-
-                        let duration = started.elapsed();
-                        broadcast(
-                            state,
-                            &RouterEvent::Complete {
-                                id,
-                                entry: LogEntry {
-                                    ts_ms: LogEntry::now_ms(),
-                                    client: client.clone(),
-                                    provider: provider_name,
-                                    requested_model,
-                                    sent_model,
-                                    duration_ms: duration.as_millis() as u64,
-                                    tags: req.tags,
-                                    routes: req.routes,
-                                    plugins: active_plugins,
-                                    system: req.system,
-                                    messages: req.messages,
-                                    response: None,
-                                    error: Some(err.to_string()),
-                                    trace_id: current_trace_id(),
-                                    usage: None,
-                                    ttft_ms: None,
-                                    tokens_per_sec: None,
-                                },
-                            },
-                        );
                         return Err(ApiError::Upstream(err));
                     }
                 }
@@ -1561,57 +1681,17 @@ async fn dispatch(
         }
     }
 
-    if run_stage(&resolved_plugins, &state.client, Stage::PostResponse, &mut req, &mut resp, &mut active_plugins)
-        .await?
+    if run_stage(&resolved_plugins, &state.client, Stage::PostResponse, req, &mut resp, &mut progress.plugins).await?
         == Flow::Continue
     {
         if let Some(r) = &mut resp {
-            r.tags = state.response_classifiers.classify(&req, r).await;
+            r.tags = state.response_classifiers.classify(req, r).await;
         }
 
-        run_stage(&resolved_plugins, &state.client, Stage::End, &mut req, &mut resp, &mut active_plugins).await?;
+        run_stage(&resolved_plugins, &state.client, Stage::End, req, &mut resp, &mut progress.plugins).await?;
     }
 
-    let request_tags = req.tags.clone();
-    let routes = req.routes.clone();
-    let provider = provider_name.clone();
-    let model = sent_model.clone();
-    let duration = started.elapsed();
-    record_metrics(&provider_name, &sent_model, &requested_model, duration, resp.as_ref().map(|r| &r.usage), false);
-    broadcast(
-        state,
-        &RouterEvent::Complete {
-            id,
-            entry: LogEntry {
-                ts_ms: LogEntry::now_ms(),
-                client,
-                provider: provider_name,
-                requested_model,
-                sent_model,
-                duration_ms: duration.as_millis() as u64,
-                tags: req.tags,
-                routes: req.routes,
-                plugins: active_plugins,
-                system: req.system,
-                messages: req.messages,
-                response: resp.clone(),
-                error: None,
-                trace_id: current_trace_id(),
-                usage: None,
-                ttft_ms: None,
-                tokens_per_sec: None,
-            },
-        },
-    );
-
-    resp.ok_or(ApiError::NoResponse).map(|response| DispatchOutcome {
-        response,
-        request_tags,
-        provider,
-        model,
-        routes,
-        honored_params,
-    })
+    Ok(resp)
 }
 
 /// Sets `header_name` to a comma-separated tag list (e.g. `vision,nsfw`),
@@ -1710,7 +1790,10 @@ fn apply_route_headers(response: &mut Response, routes: &[RouteChoice]) {
 /// distinguished them).
 #[derive(Clone, Copy)]
 enum ClientFormat {
-    OpenAi,
+    /// `include_usage`: the client's `stream_options.include_usage`.
+    OpenAi {
+        include_usage: bool,
+    },
     Anthropic,
     Responses,
 }
@@ -1724,12 +1807,13 @@ async fn chat_completions(
 ) -> Response {
     let fwd = forwarded_headers(&headers);
     let streaming = body.stream;
+    let include_usage = body.stream_options.as_ref().is_some_and(|o| o.include_usage);
     let mut req: ChatRequest = body.into();
     if let Err(err) = apply_caller(&state, &caller, &headers, &mut req) {
         return err.into_response();
     }
     if streaming {
-        dispatch_stream(state, req, ClientFormat::OpenAi, id, fwd, caller).await
+        dispatch_stream(state, req, ClientFormat::OpenAi { include_usage }, id, fwd, caller).await
     } else {
         match dispatch(&state, req, id, fwd, caller).await {
             Ok(outcome) => {
@@ -1795,14 +1879,15 @@ async fn dispatch_stream(
     let route_model = req.model.clone();
     let mut avoid = key_avoid(&state, &caller);
     let mut attempts: u32 = 0;
-    let (chunk_stream, provider_name, sent_model, honored_params, sent_at) = loop {
+    // The upstream last tried, for the log entry if none opens a stream.
+    let mut tried = ("none".to_string(), route_model.clone());
+    let opened = loop {
         // A forced provider (the client's `x-router-provider`, or its key's
         // single provider) gets the request with its model unchanged.
         let resolved = match &req.forced_provider {
             Some(name) => {
                 if let Err(err) = check_key_provider(&caller, name) {
-                    state.in_flight.fetch_sub(1, Ordering::Relaxed);
-                    return err.into_response();
+                    break Err(err);
                 }
                 state.router.provider(name).map(|p| (p, route_model.clone()))
             }
@@ -1810,17 +1895,14 @@ async fn dispatch_stream(
                 state.router.resolve_avoiding(&route_model, &req.tags, &req.routes, &req.needed_capabilities(), &avoid)
             }
         };
-        let (provider, target_model) = match resolved {
-            Some(p) => p,
-            None => {
-                state.in_flight.fetch_sub(1, Ordering::Relaxed);
-                return no_provider(&state, &route_model, &req, &avoid, &requested_model, started).into_response();
-            }
+        let Some((provider, target_model)) = resolved else {
+            break Err(no_provider(&state, &route_model, &req, &avoid, &requested_model, started));
         };
 
         let provider_name = provider.name.clone();
         let honored_params = req.honored_params(provider.format);
         let sent_model = target_model.clone();
+        tried = (provider_name.clone(), sent_model.clone());
         tracing::Span::current().record("provider", &provider_name);
         tracing::Span::current().record("model", &sent_model);
         broadcast(
@@ -1837,47 +1919,93 @@ async fn dispatch_stream(
         let send_span = tracing::info_span!("provider.send", provider = %provider_name, model = %sent_model);
         state.router.health().begin_attempt(&provider_name, &sent_model);
         let attempt_started = Instant::now();
-        match provider.send_streaming(&state.client, &req, &fwd).instrument(send_span).await {
+        match open_stream_with_timeout(provider, &state.client, &req, state.request_timeout, &fwd)
+            .instrument(send_span)
+            .await
+        {
             Ok(s) => {
                 // The stream opened: as healthy as a streamed upstream can be
                 // shown to be before its first byte. Latency is time to open.
                 state.router.health().record_success(&provider_name, &sent_model, attempt_started.elapsed());
-                break (s, provider_name, sent_model, honored_params, attempt_started);
+                break Ok((s, provider_name, sent_model, honored_params, attempt_started));
             }
             Err(e) => {
                 record_metrics(&provider_name, &sent_model, &requested_model, started.elapsed(), None, true);
                 let kind = note_failure(&state, &provider_name, &sent_model, &e);
-                if req.forced_provider.is_none() && kind.should_fail_over() && attempts < state.failover_attempts {
+                if req.forced_provider.is_none()
+                    && kind.should_fail_over()
+                    && attempts < state.failover_attempts
+                    && avoid_failed(&state, &route_model, &req, &mut avoid, kind, &provider_name, &sent_model)
+                {
                     attempts += 1;
                     tracing::warn!(
                         "upstream {provider_name}/{sent_model} failed ({e:#}); failing over ({attempts}/{} attempts used)",
                         state.failover_attempts
                     );
-                    avoid_failed(&mut avoid, kind, &provider_name, &sent_model);
                     continue;
                 }
-                state.in_flight.fetch_sub(1, Ordering::Relaxed);
-                return ApiError::Upstream(e).into_response();
+                break Err(ApiError::Upstream(e));
             }
+        }
+    };
+    let (chunk_stream, provider_name, sent_model, honored_params, sent_at) = match opened {
+        Ok(opened) => opened,
+        Err(err) => {
+            state.in_flight.fetch_sub(1, Ordering::Relaxed);
+            let (provider, sent_model) = tried;
+            broadcast(
+                &state,
+                &RouterEvent::Complete {
+                    id,
+                    entry: LogEntry {
+                        ts_ms: LogEntry::now_ms(),
+                        client,
+                        provider,
+                        requested_model,
+                        sent_model,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        tags: req.tags,
+                        routes: req.routes,
+                        plugins: Vec::new(),
+                        system: req.system,
+                        messages: req.messages,
+                        response: None,
+                        error: Some(err.log_message()),
+                        trace_id: current_trace_id(),
+                        usage: None,
+                        ttft_ms: None,
+                        tokens_per_sec: None,
+                    },
+                },
+            );
+            return err.into_response();
         }
     };
     let tags = req.tags.clone();
     let routes = req.routes.clone();
+    let (tags_header, provider_header, model_header) = (tags.clone(), provider_name.clone(), sent_model.clone());
 
     // Tee the stream's final `Done` usage into a slot the completion task
     // can read — it's the only place token counts exist for a streamed
     // request, and it would otherwise be lost to metrics/logging once
     // rendered into wire-format bytes — and time its tokens as they arrive
     // (see `crate::speed`).
-    let captured: Arc<std::sync::Mutex<(Option<Usage>, TokenClock)>> = Arc::default();
+    // An upstream error mid-stream is kept too, for the log and the
+    // upstream's health.
+    let captured: Arc<std::sync::Mutex<StreamTee>> = Arc::default();
     let slot = captured.clone();
     let chunk_stream = chunk_stream.map(move |item| {
-        if let Ok(event) = &item
-            && let Ok(mut slot) = slot.lock()
-        {
-            slot.1.note(event, Instant::now());
-            if let StreamEvent::Done { usage, .. } = event {
-                slot.0 = Some(usage.clone());
+        if let Ok(mut slot) = slot.lock() {
+            match &item {
+                Ok(event) => {
+                    slot.clock.note(event, Instant::now());
+                    if let StreamEvent::Done { usage, .. } = event {
+                        slot.usage = Some(usage.clone());
+                    }
+                }
+                Err(err) => {
+                    slot.error.get_or_insert_with(|| format!("{err:#}"));
+                }
             }
         }
         item
@@ -1886,7 +2014,7 @@ async fn dispatch_stream(
     // Render the canonical event stream into whichever wire format the
     // client that hit this endpoint expects.
     let rendered_stream = match client_format {
-        ClientFormat::OpenAi => openai::render_stream(chunk_stream, req.model.clone()),
+        ClientFormat::OpenAi { include_usage } => openai::render_stream(chunk_stream, req.model.clone(), include_usage),
         ClientFormat::Anthropic => anthropic::render_stream(chunk_stream, req.model.clone()),
         ClientFormat::Responses => responses::render_stream(chunk_stream, req.model.clone()),
     };
@@ -1909,30 +2037,44 @@ async fn dispatch_stream(
             let ping_every = Duration::from_secs(15);
             let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
 
+            // Whether the client went away before the stream ended. Its
+            // request is still logged, so the dashboard doesn't show it in
+            // flight forever and what it used so far is counted.
+            let mut disconnected = false;
             loop {
                 tokio::select! {
                     item = stream.next() => match item {
                         Some(item) => {
                             if tx.send(item).await.is_err() {
-                                return; // client disconnected
+                                disconnected = true;
+                                break;
                             }
                         }
                         None => break,
                     },
                     _ = ping.tick() => {
                         if tx.send(Ok(bytes::Bytes::from_static(b": ping\n\n"))).await.is_err() {
-                            return; // client disconnected
+                            disconnected = true;
+                            break;
                         }
                     }
                 }
             }
+            // Stops reading from the upstream, if it's still sending.
+            drop(stream);
 
             let duration = started.elapsed();
-            let (usage, clock) = captured.lock().map(|slot| slot.clone()).unwrap_or_default();
+            let StreamTee { usage, clock, error } = captured.lock().map(|slot| slot.clone()).unwrap_or_default();
+            if let Some(err) = &error {
+                let err = anyhow::anyhow!("{err}");
+                note_failure(&state_clone, &provider_name, &sent_model, &err);
+            }
+            let error =
+                error.or_else(|| disconnected.then(|| "client disconnected before the stream ended".to_string()));
             if let (Some(u), Some(p)) = (&usage, state_clone.router.provider(&provider_name)) {
                 p.limits().note_tokens(&sent_model, u64::from(u.input_tokens) + u64::from(u.output_tokens));
             }
-            record_metrics(&provider_name, &sent_model, &requested_model, duration, usage.as_ref(), false);
+            record_metrics(&provider_name, &sent_model, &requested_model, duration, usage.as_ref(), error.is_some());
             let speed = clock.speed(sent_at, usage.as_ref().map_or(0, |u| u.output_tokens));
             crate::speed::record_metrics(&provider_name, &sent_model, &requested_model, speed);
             state_clone.router.health().record_speed(&provider_name, &sent_model, speed);
@@ -1953,7 +2095,7 @@ async fn dispatch_stream(
                         system: req.system,
                         messages: req.messages,
                         response: None,
-                        error: None,
+                        error,
                         trace_id: current_trace_id(),
                         usage,
                         ttft_ms: speed.ttft_ms,
@@ -1972,9 +2114,24 @@ async fn dispatch_stream(
         .header(header::CONNECTION, "keep-alive")
         .body(body)
         .unwrap();
+    // What's known before the first byte; token counts and response tags
+    // come only once the stream ends, too late for headers.
+    apply_tags_header(&mut response, X_ROUTER_REQUEST_TAGS, &tags_header);
+    apply_header(&mut response, X_ROUTER_PROVIDER, &provider_header);
+    apply_header(&mut response, X_ROUTER_MODEL, &model_header);
     apply_route_headers(&mut response, &routes);
     apply_params_header(&mut response, &honored_params);
     response
+}
+
+/// What [`dispatch_stream`] learns from a stream's events as they pass to
+/// the client: its usage (from `Done`), its timing, and the first upstream
+/// error, if any.
+#[derive(Clone, Default)]
+struct StreamTee {
+    usage: Option<Usage>,
+    clock: TokenClock,
+    error: Option<String>,
 }
 
 async fn messages(
@@ -4013,6 +4170,118 @@ mod tests {
         assert_eq!(pair["tokens_per_sec_ewma"].as_f64(), Some(rate));
     }
 
+    /// An OpenAI-format upstream that answers every chat request with the
+    /// SSE body `sse`, and hands back the request bodies it got.
+    async fn fixed_stream_upstream(sse: &'static str) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let log = seen.clone();
+        let url = serve(AxumRouter::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(body);
+                    Response::builder().header(header::CONTENT_TYPE, "text/event-stream").body(Body::from(sse)).unwrap()
+                }
+            }),
+        ))
+        .await;
+        (url, seen)
+    }
+
+    /// Sends a chat request through `app`, returning the response's status,
+    /// headers and body.
+    async fn stream_through(app: &AxumRouter, body: Value) -> (StatusCode, HeaderMap, String) {
+        use tower::ServiceExt;
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        // A stream the router aborts (after an upstream error) reads as
+        // an error here, like a dropped connection.
+        let body = match axum::body::to_bytes(response.into_body(), 1 << 20).await {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(err) => format!("<aborted: {err}>"),
+        };
+        (status, headers, body)
+    }
+
+    #[tokio::test]
+    async fn a_streamed_openai_reply_counts_the_usage_that_follows_finish_reason() {
+        // OpenAI's `include_usage` shape: usage in a chunk of its own, after
+        // the one with `finish_reason`.
+        let (upstream, seen) = fixed_stream_upstream(concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        let (app, mut events) = app_with_auth(&upstream, Auth::none());
+        let (status, headers, body) = stream_through(
+            &app,
+            json!({"model": "m", "stream": true, "stream_options": {"include_usage": true},
+                   "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // The upstream was asked for its usage.
+        assert_eq!(seen.lock().unwrap()[0]["stream_options"], json!({"include_usage": true}));
+        // The client, which asked too, got it.
+        assert!(body.contains(r#""prompt_tokens":5"#), "{body}");
+        // A streamed reply names its provider and model like any other.
+        assert_eq!(header_value_of(&headers, X_ROUTER_PROVIDER), Some("ollama"));
+        assert_eq!(header_value_of(&headers, X_ROUTER_MODEL), Some("m"));
+
+        let entry = completed(&mut events).await;
+        assert_eq!(entry["usage"], json!({"input_tokens": 5, "output_tokens": 3}));
+        assert!(entry["error"].is_null(), "{entry}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_upstream_cuts_off_is_logged_as_an_error() {
+        let (upstream, _) =
+            fixed_stream_upstream("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hal\"}}]}\n\n").await;
+        let (app, mut events) = app_with_auth(&upstream, Auth::none());
+        let (_, _, body) = stream_through(
+            &app,
+            json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert!(!body.contains("[DONE]"), "a cut-off reply must not look finished: {body}");
+        let entry = completed(&mut events).await;
+        assert!(entry["error"].as_str().unwrap().contains("ended its stream"), "{entry}");
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_upstream_fails_is_still_logged_streamed_or_not() {
+        // Nothing listens on port 1.
+        let (app, mut events) = app_with_auth("http://127.0.0.1:1", Auth::none());
+        for stream in [false, true] {
+            let (status, _, body) = stream_through(
+                &app,
+                json!({"model": "m", "stream": stream, "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            // The cause is kept, not just "calling provider 'ollama'".
+            let message =
+                serde_json::from_str::<Value>(&body).unwrap()["error"]["message"].as_str().unwrap().to_string();
+            assert!(message.starts_with("calling provider 'ollama': "), "{message}");
+            let entry = completed(&mut events).await;
+            assert_eq!(entry["provider"], "ollama");
+            assert!(entry["error"].as_str().unwrap().starts_with("calling provider 'ollama': "), "{entry}");
+        }
+    }
+
+    fn header_value_of<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
     #[tokio::test]
     async fn dashboard_upstreams_reports_the_poll_interval_and_origins() {
         use tower::ServiceExt;
@@ -4271,3 +4540,7 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
+
+#[cfg(test)]
+#[path = "server_failover_tests.rs"]
+mod failover_tests;

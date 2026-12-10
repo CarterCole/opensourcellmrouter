@@ -283,7 +283,9 @@ Every response carries six `X-Router-*` headers without ever touching the
 OpenAI/Anthropic response body: `X-Router-Request-Tags` (e.g. `vision`),
 `X-Router-Response-Tags` (e.g. `refusal`), `X-Router-Provider` (which
 provider handled it), `X-Router-Model` (the model actually sent), and
-`X-Router-Input-Tokens`/`X-Router-Output-Tokens` (token usage). The same data
+`X-Router-Input-Tokens`/`X-Router-Output-Tokens` (token usage). Streamed
+responses carry the request tags, provider and model; their token usage is
+only known once the stream ends, so it's in the log. The same data
 shows up in logs/dashboard. `X-Router-Params-Honored` lists which of
 `temperature`, `top_p`, `seed` and `stop` reached the upstream; see
 [`config.eval.example.toml`](config.eval.example.toml) for a deterministic

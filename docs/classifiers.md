@@ -397,7 +397,10 @@ The two tag headers and `X-Router-Params-Honored` are comma-separated and
 omitted entirely when empty; the other four are always present once a
 response exists. `X-Router-Params-Honored` is also set on streaming
 responses, and never lists `seed` for an Anthropic provider (the Messages
-API has none). The same data is
+API has none). A streamed response carries `X-Router-Request-Tags`,
+`X-Router-Provider` and `X-Router-Model` too; its token counts and response
+tags exist only once the stream has ended, after the headers are sent, so
+they're in the log entry instead. The same data is
 recorded in the request log/dashboard feed: request tags under `tags`,
 response tags and usage nested under `response.tags`/`response.usage`, and
 `provider`/`sent_model` at the top level of each `LogEntry`.
