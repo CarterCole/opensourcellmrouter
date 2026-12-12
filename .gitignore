@@ -3,3 +3,7 @@
 logs/
 config.toml
 dist/
+
+# config backups contain live API keys — never commit
+config.toml.bak*
+config.toml.*.bak
