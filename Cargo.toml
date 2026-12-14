@@ -63,6 +63,8 @@ cev-model = { version = "0.2.1", optional = true }
 cev-rs = "0.2.1"
 cev-runtime = { version = "0.2.1", optional = true }
 ed25519-dalek = "2"
+# Session tokens a DID's own device signs (src/auth.rs, kith spec §3.3): key event log replay and chain checks.
+kith-core = { git = "https://github.com/CarterCole/kith", rev = "0ae01a8f4e49ae6977ddb17ead61290527796b51" }
 futures-core = "0.3.32"
 futures-util = "0.3.32"
 indexmap = { version = "2", features = ["serde"] }

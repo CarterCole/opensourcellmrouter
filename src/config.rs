@@ -405,6 +405,20 @@ pub struct KithAuthConfig {
     /// accepts anyone the hub signs for. Required: a hub that lets people
     /// sign up would otherwise let anyone in.
     pub subjects: Vec<String>,
+    /// Also accept session tokens (kith spec §3.3) that a listed subject's
+    /// own device signs, with no hub token: a device grant certifies a
+    /// session key, which signs a token for this router's audience that
+    /// lives at most 5 minutes and is used once. The DID's key event log is
+    /// fetched from `kel_url` and replayed here, so the device must be one
+    /// the DID's log says is active. Needs `subjects` to list DIDs (not
+    /// `"*"`). For agents and small devices that can't reach the hub.
+    #[serde(default)]
+    pub sessions: bool,
+    /// Where a DID's key event log is fetched, with `{did}` in it. Defaults
+    /// to `<issuer>/v1/kel/{did}`. Must be `https` unless it's on this
+    /// machine.
+    #[serde(default)]
+    pub kel_url: Option<String>,
 }
 
 impl Default for ServerConfig {
