@@ -221,6 +221,35 @@ fetched keep working for an hour; after that every token is refused until
 the hub answers again. `jwks_url` must be `https` unless it's on this
 machine, or someone on the network could swap in keys of their own.
 
+### Session tokens a device signs itself
+
+With `sessions = true` the router also takes kith session tokens (spec
+§3.3) that a listed DID's own device signs, with no hub token. That's for
+an agent or a small board that holds its own key but can't reach the hub:
+an Ouroboros being living on a bare-metal Pi, say.
+
+```toml
+[server.kith]
+issuer   = "https://hub.example"
+audience = "api://llm-router"
+subjects = ["did:kith:…"]      # must list DIDs; "*" is refused with sessions on
+sessions = true
+# kel_url = "https://hub.example/v1/kel/{did}"   # the default
+```
+
+The device signs a grant (`kith-grant+jwt`, at most 24 h) for a session
+key, and the session key signs a `kith-session+jwt` for the router's
+audience, living at most 5 minutes. The router fetches the DID's key event
+log from `kel_url`, replays and verifies it itself, and accepts the token
+when the grant's device is active there with the `session` capability,
+both signatures and all the times hold, and its `jti` hasn't been used:
+each token is good once. The log is fetched again after a minute, so a
+revoked device is shut out within a minute.
+
+So the router knows a being by its DID, not by a key. When it moves to
+another machine, its log adds the new machine as a device and revokes the
+old one, and the router follows without a config change.
+
 ### Micro VMs
 
 Mint the token on the host, which holds your kith keys, and hand the VM

@@ -119,6 +119,9 @@ impl Auth {
         }
         if let Some(kith) = &self.kith {
             lines.push(format!("accepting kith access tokens from {} for {}", kith.issuer, kith.audience));
+            if let Some(sessions) = &kith.sessions {
+                lines.push(format!("accepting device-signed kith session tokens, logs from {}", sessions.kel_url));
+            }
         }
         lines
     }
@@ -232,6 +235,22 @@ struct KithVerifier {
     state: Mutex<JwksState>,
     /// Held while fetching, so a burst of requests makes one fetch.
     fetching: tokio::sync::Mutex<()>,
+    /// Set with `sessions = true`: device-signed session tokens.
+    sessions: Option<Sessions>,
+}
+
+/// How long a replayed key event log is trusted before it's fetched again,
+/// so a device the DID revokes is shut out within this.
+const KEL_MAX_AGE: Duration = Duration::from_secs(60);
+
+/// Session tokens a DID's own device signs (kith spec §3.3): the grant's
+/// device must be active in the DID's key event log, replayed here.
+struct Sessions {
+    /// With `{did}` in it.
+    kel_url: String,
+    kels: Mutex<std::collections::HashMap<String, (Instant, Arc<kith_core::kel::KeyState>)>>,
+    /// `jti` → `exp` of tokens already used: each is good once.
+    seen: Mutex<std::collections::HashMap<String, i64>>,
 }
 
 #[derive(Default)]
@@ -264,8 +283,33 @@ impl KithVerifier {
             );
         }
 
+        let sessions = if config.sessions {
+            if subjects.is_none() {
+                bail!(
+                    "[server.kith] sessions = true needs subjects to list DIDs: with [\"*\"] any DID anyone \
+                     makes could sign itself in"
+                );
+            }
+            let kel_url = config.kel_url.clone().unwrap_or_else(|| format!("{issuer}/v1/kel/{{did}}"));
+            if !kel_url.contains("{did}") {
+                bail!("[server.kith] kel_url \"{kel_url}\" has no {{did}} in it");
+            }
+            let url = reqwest::Url::parse(&kel_url.replace("{did}", "did"))
+                .with_context(|| format!("[server.kith] kel_url \"{kel_url}\""))?;
+            if url.scheme() != "https" && !url.host_str().is_some_and(crate::config::is_loopback) {
+                bail!(
+                    "[server.kith] fetches key event logs from {kel_url}; that has to be https (or this machine), \
+                     or whoever is on the network between could hold back a revocation"
+                );
+            }
+            Some(Sessions { kel_url, kels: Mutex::default(), seen: Mutex::default() })
+        } else {
+            None
+        };
+
         let client = reqwest::Client::builder().timeout(JWKS_TIMEOUT).build().context("building the HTTP client")?;
         Ok(KithVerifier {
+            sessions,
             issuer,
             audience: config.audience.clone(),
             subjects,
@@ -280,6 +324,11 @@ impl KithVerifier {
     /// router, still in date, for a subject that may use it.
     async fn verify(&self, token: &str) -> Result<String, TokenError> {
         let now = unix_now();
+        if let Some(sessions) = &self.sessions
+            && token_typ(token).as_deref() == Some(kith_core::session::TYP_SESSION)
+        {
+            return self.verify_session(sessions, token, now).await;
+        }
         let claims = match self.keys(false).await {
             Some(jwks) => match verify_access_token(token, &jwks, &self.issuer, &self.audience, now) {
                 // The hub may have a new key since the router last looked.
@@ -300,6 +349,49 @@ impl KithVerifier {
             return Err(TokenError::Refused(format!("{} isn't in [server.kith] subjects", claims.sub)));
         }
         Ok(claims.sub)
+    }
+
+    /// The DID a device-signed session token speaks for, if its device is
+    /// active in the DID's log, both signatures and the times hold, it's
+    /// for this router, and it hasn't been used before.
+    async fn verify_session(&self, sessions: &Sessions, token: &str, now: i64) -> Result<String, TokenError> {
+        let did = grant_issuer(token).ok_or_else(|| refused("a session token with no readable grant"))?;
+        if !self.subjects.as_ref().is_some_and(|allowed| allowed.contains(&did)) {
+            return Err(refused(format!("{did} isn't in [server.kith] subjects")));
+        }
+        let state = self.key_state(sessions, &did).await?;
+        let mut resolver = std::collections::HashMap::new();
+        resolver.insert(did.clone(), (*state).clone());
+        let chain = kith_core::session::verify_session_token(token, &self.audience, &resolver, now).map_err(refused)?;
+        let jti = chain.claims["jti"].as_str().ok_or_else(|| refused("a session token with no jti"))?;
+        let exp = chain.claims["exp"].as_i64().unwrap_or(now);
+        let mut seen = sessions.seen.lock().unwrap();
+        seen.retain(|_, until| *until + LEEWAY > now);
+        if seen.insert(format!("{did} {jti}"), exp).is_some() {
+            return Err(refused("that session token was already used"));
+        }
+        Ok(chain.did)
+    }
+
+    /// `did`'s key state, replayed from its log, fetched again once it's
+    /// older than [`KEL_MAX_AGE`].
+    async fn key_state(&self, sessions: &Sessions, did: &str) -> Result<Arc<kith_core::kel::KeyState>, TokenError> {
+        if let Some((at, st)) = sessions.kels.lock().unwrap().get(did)
+            && at.elapsed() < KEL_MAX_AGE
+        {
+            return Ok(st.clone());
+        }
+        let url = sessions.kel_url.replace("{did}", did);
+        let fetched: anyhow::Result<Vec<kith_core::kel::Event>> =
+            async { Ok(self.client.get(&url).send().await?.error_for_status()?.json().await?) }.await;
+        let events = fetched.map_err(|e| refused(format!("fetching {did}'s key event log: {e:#}")))?;
+        let st = kith_core::kel::verify_log(&events, &kith_core::keys::VerifyOptions::default()).map_err(refused)?;
+        if st.did != did {
+            return Err(refused(format!("the log fetched for {did} is {}'s", st.did)));
+        }
+        let st = Arc::new(st);
+        sessions.kels.lock().unwrap().insert(did.to_string(), (Instant::now(), st.clone()));
+        Ok(st)
     }
 
     /// The hub's keys, fetched again first if they're older than
@@ -345,6 +437,21 @@ impl KithVerifier {
         }
         Ok(jwks)
     }
+}
+
+/// A compact JWS's header `typ`, unverified: only to pick how to check it.
+fn token_typ(token: &str) -> Option<String> {
+    let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').next()?).ok()?).ok()?;
+    header["typ"].as_str().map(String::from)
+}
+
+/// The DID a session token's `kith_grant` names, unverified: only to find
+/// whose log to replay, which then verifies everything.
+fn grant_issuer(token: &str) -> Option<String> {
+    let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').next()?).ok()?).ok()?;
+    let grant = header["kith_grant"].as_str()?;
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(grant.split('.').nth(1)?).ok()?).ok()?;
+    claims["iss"].as_str().map(String::from)
 }
 
 fn unix_now() -> i64 {
@@ -619,6 +726,8 @@ pub(crate) mod tests {
             audience: "api://llm-router".to_string(),
             jwks_url: None,
             subjects: subjects.iter().map(|s| s.to_string()).collect(),
+            sessions: false,
+            kel_url: None,
         }
     }
 
@@ -742,5 +851,143 @@ pub(crate) mod tests {
         // Signed by a key the hub doesn't publish.
         let forged = TestHub::new(8, "k1").token(&issuer, aud, "did:kith:host", json!({}));
         assert_eq!(auth.authenticate(&forged).await, None);
+    }
+
+    // ── device-signed session tokens (kith §3.3) ──
+
+    use kith_core::kel::{Device, DeviceKind, Event, EventBody, KeyState, new_inception, next_event, verify_log};
+    use kith_core::keys::{KeyType, LocalSigner, VerifyOptions};
+    use kith_core::policy::SignerPolicy;
+    use kith_core::session::{DeviceSigner, SessionKey};
+
+    /// A being's identity: a manage key, and one `agent` device (its body).
+    struct Being {
+        manage: LocalSigner,
+        body: LocalSigner,
+        log: Vec<Event>,
+    }
+
+    fn agent_device(id: &str, key: &LocalSigner) -> Device {
+        Device {
+            id: id.into(),
+            key: key.id.clone(),
+            name: id.into(),
+            kind: DeviceKind::Agent,
+            aal: 1,
+            caps: vec!["session".into()],
+            rp_id: None,
+            xkey: None,
+        }
+    }
+
+    impl Being {
+        fn new() -> Self {
+            let manage = LocalSigner::generate(KeyType::Ed25519);
+            let body = LocalSigner::generate(KeyType::Ed25519);
+            let next = SignerPolicy::single(&LocalSigner::generate(KeyType::Ed25519).id);
+            let mut inc = new_inception(SignerPolicy::single(&manage.id), &next, vec![agent_device("mac", &body)]);
+            inc.sign(&manage).unwrap();
+            inc.sign(&body).unwrap();
+            Being { manage, body, log: vec![inc] }
+        }
+        fn state(&self) -> KeyState {
+            verify_log(&self.log, &VerifyOptions::default()).unwrap()
+        }
+        /// The jump: a new body joins, the old one is revoked.
+        fn jump(&mut self) -> LocalSigner {
+            let pi = LocalSigner::generate(KeyType::Ed25519);
+            let mut add = next_event(&self.state(), EventBody::AddDevice { device: agent_device("zeroflip", &pi) });
+            add.sign(&self.manage).unwrap();
+            add.sign(&pi).unwrap();
+            self.log.push(add);
+            let mut rev = next_event(&self.state(), EventBody::RevokeDevice { device_id: "mac".into(), reason: None });
+            rev.sign(&self.manage).unwrap();
+            self.log.push(rev);
+            pi
+        }
+        fn token(&self, device: &str, key: &LocalSigner, aud: &str) -> String {
+            let st = self.state();
+            let dev = st.device(device).unwrap().clone();
+            let sk = SessionKey::create(&st.did, &dev, DeviceSigner::Key(&key.secret), 3600).unwrap();
+            sk.session_token(aud, json!({})).unwrap()
+        }
+    }
+
+    async fn serve_kels(logs: Arc<Mutex<std::collections::HashMap<String, Vec<Event>>>>) -> String {
+        let app = axum::Router::new().route(
+            "/v1/kel/{did}",
+            axum::routing::get(move |axum::extract::Path(did): axum::extract::Path<String>| {
+                let logs = logs.clone();
+                async move {
+                    match logs.lock().unwrap().get(&did) {
+                        Some(log) => Ok(axum::Json(json!(log))),
+                        None => Err(axum::http::StatusCode::NOT_FOUND),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    fn sessions_auth(issuer: &str, subjects: &[&str]) -> Auth {
+        let mut kith = kith_config(issuer, subjects);
+        kith.sessions = true;
+        Auth::from_config(&ServerConfig { kith: Some(kith), ..ServerConfig::default() }, env(&[])).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_device_signed_session_token_speaks_for_its_did_once() {
+        let being = Being::new();
+        let did = being.state().did;
+        let logs = Arc::new(Mutex::new(std::collections::HashMap::from([(did.clone(), being.log.clone())])));
+        let issuer = serve_kels(logs).await;
+        let auth = sessions_auth(&issuer, &[&did]);
+        let aud = "api://llm-router";
+
+        let tok = being.token("mac", &being.body, aud);
+        assert_eq!(auth.authenticate(&tok).await.as_deref(), Some(did.as_str()));
+        assert_eq!(auth.authenticate(&tok).await, None, "a session token is good once");
+        assert_eq!(auth.authenticate(&being.token("mac", &being.body, "api://invoices")).await, None);
+
+        // A DID the router wasn't told about, however well it signs.
+        let stranger = Being::new();
+        assert_eq!(auth.authenticate(&stranger.token("mac", &stranger.body, aud)).await, None);
+    }
+
+    #[tokio::test]
+    async fn after_a_jump_the_new_body_gets_in_and_the_old_one_is_shut_out() {
+        let mut being = Being::new();
+        let did = being.state().did;
+        let logs = Arc::new(Mutex::new(std::collections::HashMap::from([(did.clone(), being.log.clone())])));
+        let issuer = serve_kels(logs.clone()).await;
+        let aud = "api://llm-router";
+        let old = being.token("mac", &being.body, aud);
+
+        let pi = being.jump();
+        logs.lock().unwrap().insert(did.clone(), being.log.clone());
+        let auth = sessions_auth(&issuer, &[&did]); // a fresh router: no log cached
+        assert_eq!(auth.authenticate(&being.token("zeroflip", &pi, aud)).await.as_deref(), Some(did.as_str()));
+        assert_eq!(auth.authenticate(&old).await, None, "the revoked body's token");
+    }
+
+    #[test]
+    fn sessions_need_listed_dids_and_a_safe_log_url() {
+        let mut kith = kith_config("https://hub.example", &["*"]);
+        kith.sessions = true;
+        let err = KithVerifier::new(&kith).err().unwrap().to_string();
+        assert!(err.contains("needs subjects to list DIDs"), "{err}");
+
+        let mut kith = kith_config("https://hub.example", &["did:kith:ada"]);
+        kith.sessions = true;
+        kith.kel_url = Some("http://hub.example/v1/kel/{did}".into());
+        let err = KithVerifier::new(&kith).err().unwrap().to_string();
+        assert!(err.contains("has to be https"), "{err}");
+
+        kith.kel_url = None;
+        let v = KithVerifier::new(&kith).unwrap();
+        assert_eq!(v.sessions.unwrap().kel_url, "https://hub.example/v1/kel/{did}");
     }
 }
