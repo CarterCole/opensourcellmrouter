@@ -2630,7 +2630,8 @@ dependencies = [
 [[package]]
 name = "kith-core"
 version = "0.8.0"
-source = "git+https://github.com/CarterCole/kith?rev=0ae01a8f4e49ae6977ddb17ead61290527796b51#0ae01a8f4e49ae6977ddb17ead61290527796b51"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "463b6344bc9aad965b528c46b95803faa669413e32a6c417a65eb3e70d703bcd"
 dependencies = [
  "base64 0.22.1",
  "bls12_381",
